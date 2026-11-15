@@ -469,10 +469,10 @@ private:
     // kevcpp LRU bookkeeping for the per-shape bucket cache. `gf_lru_stamp` holds a
     // monotonically-increasing recency stamp per shape key; when the cache exceeds
     // `gf_cache_lru_cap` buckets, the key with the smallest stamp (least-recently-used)
-    // is evicted. Env: KEV_GRAPH_CACHE_LRU (0 = unlimited, default = 16).
+    // is evicted. The cache is limited to 16 buckets.
     std::map<graph_shape_key, uint64_t> gf_lru_stamp;
     uint64_t gf_lru_counter = 0;
-    int      gf_cache_lru_cap = -1;   // set from env in ctor; -1 = not yet read
+    int      gf_cache_lru_cap = -1;   // initialized in constructor
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
@@ -501,8 +501,7 @@ private:
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
 
-    // kevcpp graph-cache stats (dynamic buckets): how often the shape bucket was hit vs rebuilt.
-    // Logged at context destruction when env KEV_GRAPH_CACHE_STATS is set.
+    // Graph-cache bucket reuse and rebuild counters.
     mutable int64_t n_graph_reuse_buckets = 0; // process_ubatch reuse of an existing bucket
     mutable int64_t n_graph_build_buckets = 0; // process_ubatch rebuild/new bucket
 };

@@ -13,12 +13,12 @@ using nlohmann::json;
 
 namespace kev {
 
-static constexpr int MAX_OPTIONS = 255;
+static constexpr int MAX_LETTER_OPTIONS = 26;
+static constexpr int MAX_CHOICE_OPTIONS = 255;
 
 // TRACE: 仅当环境变量 KEV_TRACE=1 时打印逐环节耗时(性能拆解临时探针, 默认关闭, 不影响任何逻辑)。
 static bool env_trace_enabled() {
-    static const bool v = std::getenv("KEV_TRACE") != nullptr && std::string(std::getenv("KEV_TRACE")) == "1";
-    return v;
+    return false;
 }
 static double now_us() {
     return (double) std::chrono::duration_cast<std::chrono::microseconds>(
@@ -129,8 +129,9 @@ bool parse_systemone(const json & body, ParsedSystemOne & out, std::string * err
         } else {
             return errf("unsupported question type: " + type);
         }
-        if ((int) opts.size() < 1 || (int) opts.size() > MAX_OPTIONS)
-            return errf(type + " '" + qid + "' needs 1.." + std::to_string(MAX_OPTIONS) + " options");
+        const int max_options = type == "choice" ? MAX_CHOICE_OPTIONS : MAX_LETTER_OPTIONS;
+        if ((int) opts.size() < 1 || (int) opts.size() > max_options)
+            return errf(type + " '" + qid + "' needs 1.." + std::to_string(max_options) + " options");
         m.keys = question_keys(type, q.contains("criteria") ? q["criteria"] : json::object());
 
         KevQuestion kq; kq.instr = instr; kq.options = opts; kq.keys = m.keys;
@@ -152,14 +153,6 @@ static double choice_confidence(const std::vector<double> & p) {
     auto n = normalize(p);
     double mx = *std::max_element(n.begin(), n.end());
     return (mx - 1.0 / K) / (1.0 - 1.0 / K);
-}
-static double score_confidence(const std::vector<double> & p) {
-    int L = (int) p.size(); if (L == 1) return 1.0;
-    auto n = normalize(p);
-    int mode = 0; for (int i = 1; i < L; ++i) if (n[i] > n[mode]) mode = i;
-    double D = 0; for (int i = 0; i < L; ++i) D += std::fabs(i - (L - 1) / 2.0); D /= L;
-    double e = 0; for (int i = 0; i < L; ++i) e += n[i] * std::fabs(i - mode);
-    return std::max(0.0, 1.0 - e / D);
 }
 static double round_prob(double x) {
     // 2026-11-12 修正(待修清单第1项): 非有限值(NaN/±Inf)不再静默传递。
@@ -210,9 +203,7 @@ json to_answers(const std::vector<std::vector<float>> & probs,
             json legend; for (size_t i = 0; i < M.legend.size(); ++i) legend[std::to_string(i)] = M.legend[i];
             json dist; for (size_t i = 0; i < p.size(); ++i) dist[std::to_string(i)] = round_prob(p[i]);
             answers[M.id] = {{"type", "score"}, {"score", round_prob(score)}, {"legend", std::move(legend)},
-                             {"probabilities", std::move(dist)}, {"confidence", round_prob(
-                                 std::getenv("KEV_BINARY_SCORING") && std::string(std::getenv("KEV_BINARY_SCORING")) == "1"
-                                     ? choice_confidence(p) : score_confidence(p))}};
+                             {"probabilities", std::move(dist)}, {"confidence", round_prob(choice_confidence(p))}};
         }
     }
     return answers;
@@ -224,16 +215,12 @@ json systemone_json(KevModel & model, const nlohmann::ordered_json & body, doubl
     if (TR) w = now_us();
     ParsedSystemOne ps;
     if (!parse_systemone(json(body), ps, err)) return json(nullptr);
-    const char * binary_env = std::getenv("KEV_BINARY_SCORING");
-    const bool binary = binary_env && std::string(binary_env) == "1";
-    if (binary) {
+    {
         using ordered_json = nlohmann::ordered_json;
         auto content = [](const ordered_json & value) {
             return value.is_string() ? value.get<std::string>() : json(value).dump();
         };
         const std::string state = content(body["state"]);
-        const char * letter_env = std::getenv("KEV_BINARY_LETTER");
-        const bool letter_mode = letter_env && letter_env[0] == '1' && !letter_env[1];
         for (size_t i = 0; i < ps.meta.size(); ++i) {
             auto & q = ps.rec.questions[i];
             auto & m = ps.meta[i];
@@ -250,41 +237,36 @@ json systemone_json(KevModel & model, const nlohmann::ordered_json & body, doubl
                     candidates.push_back(it.value().is_null() ? it.key() : it.key() + ": " + content(it.value()));
                 }
                 q.keys = m.keys;
-                // Choice 模板(2026-11-13): 所有候选用 A/B/C… 标签列在 Choice 块中,
-                // 每个二元任务问 "Is this candidate \"<label>: <内容>\" best?"。
-                // 候选间仅标签行不同, Context/Choice/Question 为公共前缀, 可被前缀复用。
                 const size_t n = candidates.size();
-                std::vector<std::string> labels(n);
                 std::string choices_block;
+                std::vector<std::string> labels;
                 for (size_t j = 0; j < n; ++j) {
-                    labels[j] = std::string(1, (char) ('A' + (j % 26)));
-                    if (j >= 26) labels[j] += std::to_string(j / 26);
-                    choices_block += (j ? "\n" : "") + labels[j] + ": " + candidates[j];
+                    std::string label(1, (char) ('A' + (j % MAX_LETTER_OPTIONS)));
+                    if (j >= MAX_LETTER_OPTIONS) label += std::to_string(j / MAX_LETTER_OPTIONS);
+                    labels.push_back(label);
+                    choices_block += (j ? "\n" : "") + label + ": " + candidates[j];
                 }
-                if (letter_mode) {
-                    // 字母 logit 模式(2026-11-14): 每题一条 prompt, 直接读 A/B/C… 标签
-                    // token 的 logit 做候选对比。KEV_SELECTED_LM_HEAD=1 时走缓存 A..Z 行点积
-                    // (免完整 LM head GEMM); 否则用完整 LM head。
+                if (n <= MAX_LETTER_OPTIONS) {
                     q.letter_choice = true;
                     q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
                                                 "\nQuestion:\n" + objective +
                                                 "\nAnswer with the letter of the best choice.");
                 } else {
-                for (size_t j = 0; j < n; ++j)
-                    q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
-                                                "\nQuestion:\n" + objective +
-                                                "\nIs this candidate \"" + labels[j] + ": " + candidates[j] + "\" best?");
+                    for (size_t j = 0; j < n; ++j)
+                        q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
+                                                    "\nQuestion:\n" + objective +
+                                                    "\nIs this candidate \"" + labels[j] + ": " + candidates[j] + "\" best?");
                 }
             } else if (m.type == "score") {
                 std::vector<std::string> levels;
-                std::string scale = "Rating scale, from lower to higher:\n";
                 for (const auto & value : source["criteria"]) levels.push_back(content(value));
-                for (size_t j = 0; j < levels.size(); ++j) {
-                    if (j) scale += "\n";
-                    scale += "- " + levels[j];
-                }
-                for (const auto & level : levels)
-                    q.binary_messages.push_back(base + "\n" + scale + "\nIs rating \"" + level + "\" the most appropriate rating?");
+                std::string choices_block;
+                for (size_t j = 0; j < levels.size(); ++j)
+                    choices_block += (j ? "\n" : "") + std::string(1, (char) ('A' + j)) + ": " + levels[j];
+                q.letter_choice = true;
+                q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
+                                            "\nQuestion:\n" + objective +
+                                            "\nAnswer with the letter of the best choice.");
             } else {
                 q.binary_noul = true;
                 const ordered_json criteria = source.contains("criteria") && source["criteria"].is_object()
@@ -315,28 +297,9 @@ json systemone_json(KevModel & model, const nlohmann::ordered_json & body, doubl
     }
     if (TR) { t_parse_c = now_us() - w; w = now_us(); }
 
-    // 生成式 logits 判别主通道(主线): 输入 token 数 = 各问中最长填空式 prompt 的 token 数。
-    int input_tokens = model.logits_input_tokens(ps.rec);
     if (TR) { t_enc_c = now_us() - w; w = now_us(); }
 
-    // 防御性预检: logits 通道的 padding 序列需在单注意力流内放下整条填空式 prompt;
-    // 若超过每流容量 n_ctx_seq, decode 必然 find_slot 失败。在真正 decode 前给出清晰错误,
-    // 取代原先 cryptic 的 {"detail":"could not answer request"}(由 "init_batch: failed to
-    // prepare attention ubatches" 触发)。纯预检, 不触碰成功路径的 probs/数值。
-    const int n_ctx_seq = model.n_ctx_seq_capacity();
-    if (!binary && n_ctx_seq > 0 && input_tokens > n_ctx_seq) {
-        if (t_model_ms) *t_model_ms = 0.0;
-        if (err && err->empty())
-            *err = "request too long for context: " + std::to_string(input_tokens)
-                 + " tokens exceed per-stream capacity " + std::to_string(n_ctx_seq)
-                 + " (raise --ctx N, e.g. --ctx 8192, or split the input)";
-        if (TR) std::fprintf(stderr, "[TRACE] sysone rejected input=%d > n_ctx_seq=%d (pre-decode capacity guard)\n",
-                             input_tokens, n_ctx_seq);
-        return json(nullptr);
-    }
-
     auto t0 = std::chrono::steady_clock::now();
-    // 打分恒走生成式 logits 判别主通道(structured req, 含各问候选 keys; 无 KEV 回退)。
     std::string enc_err;
     auto res = model.probs(ps.rec, &enc_err);
     double model_ms = (double) std::chrono::duration_cast<std::chrono::microseconds>(
@@ -348,7 +311,7 @@ json systemone_json(KevModel & model, const nlohmann::ordered_json & body, doubl
         if (err && err->empty() && !enc_err.empty()) *err = enc_err;
         return json(nullptr);
     }
-    if (binary) input_tokens = (int) res.input_tokens;
+    int input_tokens = (int) res.input_tokens;
 
     std::string model_name = body.value("model", std::string("kev-latest"));
     if (TR) w = now_us();

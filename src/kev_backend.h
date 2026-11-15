@@ -89,6 +89,9 @@ typedef struct kev_backend_params {
     //   n_gpu_layers 进 VRAM。用于"小显存显卡: 模型放内存, 专家按需转显存"以降低显存占用。
     //   仅在 GPU/Vulkan 后端、且 n_gpu_layers != 0 时有实际效果(CPU 后端本就全在内存)。
     int         moe_offload  = 0;
+    // The caller only reads no/yes and A-Z logits; compatible backends may
+    // use a restricted output head. Otherwise retain the full vocabulary head.
+    int         allow_selected_logits = 0;
 } kev_backend_params;
 
 // Opaque handle for a live backend instance (one model+context).

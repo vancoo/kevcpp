@@ -2,7 +2,7 @@
 //
 // 用法:
 //   main_server --model <gguf> [--host 127.0.0.1] [--port 8008]
-//   可选 auth: 设环境变量 KEV_API_KEY 则要求请求头 Authorization: Bearer <key>.
+//   No built-in authentication; bind to a trusted interface or use a proxy.
 // 响应头: x-typesafe-request-id(回显或生成), server-timing.
 #include "httplib.h"
 #include "kev_api.h"
@@ -64,24 +64,16 @@ static json model_card(const kev::KevModel & m, const std::string & base) {
     card["backend_device"] = m.backend_device();
     card["backend_version"] = m.backend_version();
     card["dtype"] = "fp32";
-    card["temperature"] = m.temperature();
-    const auto & dc = m.decision_config();
-    card["decision_markers"] = {{"state", dc.state_marker}, {"question", dc.question_marker},
-                                {"option_start", dc.option_start}, {"option_end", dc.option_end},
-                                {"decide", dc.decide_marker}};
+    card["temperature"] = 1.0;
     card["prefix_cache"] = {{"size", m.prefix_cache().capacity()},
                             {"cached_prefixes", (int) m.prefix_cache().contents().size()}};
     return card;
 }
 
 int main(int argc, char ** argv) {
-    std::string model_path, lora_path, host = "127.0.0.1";
+    std::string model_path, host = "127.0.0.1";
     std::string backend = "cpu";  // pluggable backend (default "cpu")
-    std::string decision_config_file;   // 可选: 决策配置 JSON (模型无关 marker + 温度)
-    std::string opt_end_override;       // 可选: 覆盖 option_end marker (--opt-end)
-    std::string decide_token_override;  // 可选: 覆盖 decide marker (--decide-token)
     int port = 8008, threads = 0, ctx = -1, max_concurrency = 8, prefix_capacity = 4;
-    float lora_scale = 1.0f, temperature = 0.0f;
     int n_batch = 0, n_ubatch = 0;   // 0 = use backend defaults (512/256)
     bool quiet = false;
     // MoE 专家 offload / GPU 层数控制。--gpu-layers N: offload 到 GPU 的层数(负=全上设备,
@@ -96,8 +88,6 @@ int main(int argc, char ** argv) {
         if (a == "--model") model_path = next();
         else if (a == "--host") host = next();
         else if (a == "--port") port = std::atoi(next().c_str());
-        else if (a == "--lora") lora_path = next();
-        else if (a == "--lora-scale") lora_scale = (float) std::atof(next().c_str());
         else if (a == "--threads" || a == "-t") threads = std::atoi(next().c_str());
         else if (a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--max-concurrency") max_concurrency = std::atoi(next().c_str());
@@ -107,19 +97,10 @@ int main(int argc, char ** argv) {
         else if (a == "--backend") backend = next();
         else if (a == "--gpu-layers") { gpu_layers = std::atoi(next().c_str()); gpu_layers_set = true; }
         else if (a == "--moe-mode") moe_mode = next();
-        else if (a == "--decide-config") decision_config_file = next();
-        else if (a == "--temperature") temperature = (float) std::atof(next().c_str());
-        else if (a == "--opt-end") opt_end_override = next();
-        else if (a == "--decide-token") decide_token_override = next();
         else if (a == "--quiet") quiet = true;
         else if (a == "--help" || a == "-h") {
             std::fprintf(stderr,
               "usage: main_server --model gguf [options]\n"
-              "  --lora <gguf>       LoRA adapter (optional); --lora-scale f\n"
-              "  --decide-config <json> 决策配置(prompt_template/聚合/温度等), 模型无关; 见 config/ (optional)\n"
-              "  --temperature f     logits softmax 温度 (default 1.0; 覆盖 config)\n"
-              "  --opt-end <token>   覆盖 option_end marker (如 <|box_end|>; 覆盖 config)\n"
-              "  --decide-token <token> 覆盖 decide marker (question 收尾; 覆盖 config)\n"
               "  --host ip  --port p listen address/port (default 127.0.0.1:8008)\n"
               "  --threads N / -t N  compute threads (0 or unset = auto detect cores, cap 32)\n"
                "  --ctx N             context size (default 8192; 2048 typical for short states)\n"
@@ -137,7 +118,7 @@ int main(int argc, char ** argv) {
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 2; }
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "usage: main_server --model model.gguf [--decide-config cfg.json] [--host ip] [--port p] [--lora lora.gguf] [--lora-scale f] [--temperature f] [--opt-end tok] [--threads N] [--ctx N] [--quiet]\n");
+        std::fprintf(stderr, "usage: main_server --model model.gguf [options]\n");
         return 2;
     }
 
@@ -163,6 +144,9 @@ int main(int argc, char ** argv) {
     opt.max_concurrency = max_concurrency > 0 ? max_concurrency : 1;
     opt.prefix_capacity = prefix_capacity > 0 ? prefix_capacity : 1;
     opt.n_batch = n_batch; opt.n_ubatch = n_ubatch;
+    // Match the established scoring path without exposing runtime switches.
+    opt.allow_selected_logits = true;
+    opt.enable_batching = false;
     // MoE 专家 offload / GPU 层数:
     //  - 后端为 CPU 时 n_gpu_layers 恒 0(全 CPU, legacy 行为; MoE offload 无意义)。
     //  - 后端为 GPU/Vulkan 时, 未显式给 --gpu-layers 则默认全层上设备(n_gpu_layers=-1);
@@ -175,24 +159,13 @@ int main(int argc, char ** argv) {
         opt.n_gpu_layers = gpu_layers_set ? gpu_layers : -1;
     }
     opt.moe_offload  = (moe_mode == "ram") ? 1 : 0;
-    opt.decision_config = decision_config_file;
-    opt.temperature_override = temperature > 0.0f ? temperature : 0.0f;
-    opt.option_end_override  = opt_end_override;
-    opt.decide_marker_override = decide_token_override;
-    if (!lora_path.empty()) { opt.lora_path = lora_path; opt.lora_scale = lora_scale; }
-    // B2: 并发批处理开关。默认开; KEV_NO_BATCH=1 退回原 compute_mutex_ 全程串行路径
-    // (作 A/B 基准 / 可回退)。
-    if (std::getenv("KEV_NO_BATCH")) { opt.enable_batching = false; }
-    // B3: continuous-batching 窗口可调(微秒)。KEV_BATCH_AGG_US=0 即完全事件驱动(到达即解码)。
-    if (const char * agg = std::getenv("KEV_BATCH_AGG_US")) { opt.batch_aggregation_us = std::atol(agg); }
     kev::KevModel model;
     std::string err;
     if (!model.init(opt, &err)) { std::fprintf(stderr, "kevcpp error: init failed: %s\n", err.c_str()); return 1; }
     if (!quiet) {
-        std::fprintf(stderr, "kevcpp server model ready (n_embd=%d temp=%.3f lora=%s "
+        std::fprintf(stderr, "kevcpp server model ready (n_embd=%d "
                      "logits_channel=%s)\n",
-                 model.n_embd(), model.temperature(),
-                 lora_path.empty() ? "-" : lora_path.c_str(),
+                 model.n_embd(),
                  model.logits_channel_active() ? "ON" : "OFF");
         std::fprintf(stderr, "kevcpp using backend '%s' (device=%s, ver=%s)\n",
                  model.backend_name(), model.backend_device(), model.backend_version());
@@ -202,35 +175,8 @@ int main(int argc, char ** argv) {
                  n_batch > 0 ? n_batch : 512, n_ubatch > 0 ? n_ubatch : 256);
     }
 
-    // 启动预热建图(P0a): 在监听前做一次最小 dummy decode, 把 llama.cpp 进程一次性的
-    // 图构建 + compute buffer 预留移到服务起跑线之前。state(38) 与 branch(readout) 两形状
-    // 都预建, 使冷启动首个请求的 state 与 branch 都不再付一次性建图(~290ms)。
-    // 不触碰前缀缓存 / 业务输出, 数值逐位一致。默认开启; KEV_NO_WARM=1 关闭。
-    if (std::getenv("KEV_NO_WARM") == nullptr) {
-        std::string werr;
-        if (model.warm_graph(/*state_tokens=*/38, /*branch_tokens=*/151, &werr)) {
-            if (!quiet) std::fprintf(stderr, "kevcpp warmed decode graph (state+branch) before listen\n");
-        } else {
-            std::fprintf(stderr, "kevcpp warning: warm_graph failed: %s\n", werr.empty() ? "unknown" : werr.c_str());
-        }
-    }
-
-    const char * api_key = std::getenv("KEV_API_KEY");
-
     httplib::Server svr;
     svr.set_payload_max_length(16ull * 1024 * 1024);
-
-    auto maybe_auth = [&](const httplib::Request & req, httplib::Response & res) -> bool {
-        if (!api_key) return true;
-        std::string want = std::string("Bearer ") + api_key;
-        bool ok = req.has_header("authorization") && req.get_header_value("authorization") == want;
-        if (!ok) {
-            res.status = 401;
-            res.set_header("www-authenticate", "Bearer");
-            res.set_content(R"({"detail":"missing or invalid API key; send Authorization: Bearer <KEV_API_KEY>"})", "application/json");
-        }
-        return ok;
-    };
 
     svr.Post("/v1/systemone", [&](const httplib::Request & req, httplib::Response & res) {
         auto t0 = std::chrono::steady_clock::now();
@@ -239,19 +185,13 @@ int main(int argc, char ** argv) {
             return (double) std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count() / 1e3;
         };
-        if (!maybe_auth(req, res)) { if (!quiet) log_req("POST", "/v1/systemone", 401, elapsed_ms(), 0, 0); return; }
-        const bool TR = (std::getenv("KEV_TRACE") != nullptr && std::string(std::getenv("KEV_TRACE")) == "1");
-        double tw = 0.0, t_parse = 0.0, t_sys = 0.0, t_dump = 0.0, t_http = 0.0;
-        if (TR) tw = elapsed_ms();
         std::string err;
         nlohmann::ordered_json body;
         try { body = nlohmann::ordered_json::parse(req.body); }
         catch (...) { res.status = 400; res.set_content(R"({"detail":"invalid JSON body"})", "application/json");
                       if (!quiet) log_req("POST", "/v1/systemone", 400, elapsed_ms(), 0, 0); return; }
-        if (TR) { t_parse = elapsed_ms() - tw; tw = elapsed_ms(); }
         double model_ms = 0.0;
         json out = kev::systemone_json(model, body, &model_ms, &err);
-        if (TR) { t_sys = elapsed_ms() - tw; tw = elapsed_ms(); }
         if (out.is_null()) {
             res.status = 422;
             json e = {{"detail", err.empty() ? std::string("could not answer request") : err}};
@@ -260,7 +200,6 @@ int main(int argc, char ** argv) {
             return;
         }
         res.set_content(out.dump(), "application/json");
-        if (TR) { t_dump = elapsed_ms() - tw; tw = elapsed_ms(); }
         char tb[64];
         std::snprintf(tb, sizeof tb, "app;dur=%.1f", elapsed_ms());
         res.set_header("server-timing", tb);
@@ -269,9 +208,6 @@ int main(int argc, char ** argv) {
             in_tok  = out["usage"].value("input_tokens", 0);
             out_tok = out["usage"].value("output_tokens", 0);
         }
-        if (TR) t_http = elapsed_ms() - tw;
-        if (TR) std::fprintf(stderr, "[TRACE] handler json_parse=%.2fms systemone_json=%.2fms out_dump=%.2fms "
-                             "httphead+log_req=%.2fms TOTAL=%.2fms\n", t_parse, t_sys, t_dump, t_http, elapsed_ms());
         if (!quiet) log_req("POST", "/v1/systemone", 200, elapsed_ms(), in_tok, out_tok);
     });
 
@@ -282,7 +218,6 @@ int main(int argc, char ** argv) {
             return (double) std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count() / 1e3;
         };
-        if (!maybe_auth(req, res)) { if (!quiet) log_req("GET", "/v1/models", 401, elapsed_ms(), 0, 0); return; }
         auto card = [&](const std::string & name) {
             json c;
             c["name"] = name;
@@ -294,7 +229,7 @@ int main(int argc, char ** argv) {
             c["backend_device"] = model.backend_device();
             c["backend_version"] = model.backend_version();
             c["dtype"] = "fp32";
-            c["temperature"] = model.temperature();
+            c["temperature"] = 1.0;
             c["prefix_cache"] = {{"size", model.prefix_cache().capacity()},
                                  {"cached_prefixes", (int) model.prefix_cache().contents().size()}};
             return c;
@@ -306,8 +241,8 @@ int main(int argc, char ** argv) {
         if (!quiet) log_req("GET", "/v1/models", 200, elapsed_ms(), 0, 0);
     });
 
-    std::fprintf(stderr, "kevcpp server listening on %s:%d  (POST /v1/systemone, GET /v1/models; auth=%s)\n",
-                 host.c_str(), port, api_key ? "on" : "off");
+    std::fprintf(stderr, "kevcpp server listening on %s:%d  (POST /v1/systemone, GET /v1/models; no auth)\n",
+                 host.c_str(), port);
     svr.listen(host.c_str(), port);
     model.close();
     return 0;

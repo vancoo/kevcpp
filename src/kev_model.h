@@ -69,6 +69,7 @@ struct KevModelOptions {
     // MoE 专家 offload(透传给后端; 见 kev_backend.h)。
     int n_gpu_layers = 0;   // 0 = 全 CPU; 负 = 全 GPU; 正 = N 层 GPU
     int moe_offload  = 0;   // 1 = MoE 专家张量强制留 host RAM, 其余按 n_gpu_layers
+    bool allow_selected_logits = false; // Only no/yes and A-Z logits are needed.
 };
 
 class KevModel {

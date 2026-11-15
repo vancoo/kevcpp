@@ -286,22 +286,9 @@ llama_context::llama_context(
         }
     }
 
-    // kevcpp per-shape graph-cache LRU capacity. KEV_GRAPH_CACHE_LRU=N sets the max number
-    // of distinct shape buckets retained (0/absent = unlimited, default 16). Each bucket
-    // holds only that shape's graph topology/metadata (single-digit MB); the big compute
-    // buffer is reserved once and shared, so this bounds retained topologies, not weights.
-    {
-        const char * KEV_GRAPH_CACHE_LRU = getenv("KEV_GRAPH_CACHE_LRU");
-        gf_cache_lru_cap = KEV_GRAPH_CACHE_LRU ? atoi(KEV_GRAPH_CACHE_LRU) : 16;
-        if (gf_cache_lru_cap <= 0) {
-            gf_cache_lru_cap = 0;   // 0 / negative => unlimited
-        }
-        if (gf_cache_lru_cap > 0) {
-            LLAMA_LOG_INFO("%s: per-shape graph-cache LRU capacity = %d buckets\n", __func__, gf_cache_lru_cap);
-        } else {
-            LLAMA_LOG_INFO("%s: per-shape graph-cache LRU capacity = unlimited\n", __func__);
-        }
-    }
+    // Bound retained graph topologies; the compute buffer is reserved once and shared.
+    gf_cache_lru_cap = 16;
+    LLAMA_LOG_INFO("%s: per-shape graph-cache LRU capacity = %d buckets\n", __func__, gf_cache_lru_cap);
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
@@ -539,25 +526,6 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
-
-    // kevcpp graph-cache stats for A/B measurement (env KEV_GRAPH_CACHE_STATS=1)
-    if (getenv("KEV_GRAPH_CACHE_STATS")) {
-        // aggregate per-bucket metadata (the graph topology buffer each bucket owns; the
-        // ~hundreds-of-MB scheduler compute buffer is shared once and not counted here).
-        size_t agg_meta = 0, max_bucket = 0;
-        for (const auto & [key, res] : gf_res_prev) {
-            if (!res) continue;
-            agg_meta  += res->buf_compute_meta.size();
-            max_bucket = std::max(max_bucket, res->buf_compute_meta.size());
-        }
-        LLAMA_LOG_INFO("graph-cache stats: buckets_retained=%zu lru_cap=%d builds=%lld reuses=%lld reuse_rate=%.3f agg_bucket_meta=%zuKB max_bucket_meta=%zuKB\n",
-            gf_res_prev.size(), gf_cache_lru_cap,
-            (long long) n_graph_build_buckets, (long long) n_graph_reuse_buckets,
-            n_graph_reuse_buckets + n_graph_build_buckets > 0
-                ? (double) n_graph_reuse_buckets / (n_graph_reuse_buckets + n_graph_build_buckets)
-                : 0.0,
-            agg_meta / 1024, max_bucket / 1024);
-    }
 }
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
@@ -1501,12 +1469,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         n_reused++;
-        n_graph_reuse_buckets++;
     } else {
-        n_graph_build_buckets++;
-
-        int64_t t_build_us = getenv("KEV_GRAPH_CACHE_STATS") ? ggml_time_us() : 0;
-
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -1514,12 +1477,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         gf = model.build_graph(gparams);
-
-        if (t_build_us != 0) {
-            LLAMA_LOG_INFO("[GCBUILD] n_tokens=%u n_seqs=%u n_seq_tokens=%u n_outputs=%u build_ms=%.2f\n",
-                ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seq_tokens, (uint32_t) n_outputs,
-                (ggml_time_us() - t_build_us) / 1000.0);
-        }
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);

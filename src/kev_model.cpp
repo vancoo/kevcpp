@@ -66,11 +66,7 @@ bool KevModel::init(const KevModelOptions & opt, std::string * err) {
     if (!opt.option_end_override.empty()) decision_.option_end = opt.option_end_override;
     if (!opt.decide_marker_override.empty()) decision_.decide_marker = opt.decide_marker_override;
 
-    // 调研实验: 上下文校准开关(KEV_CALIB=1), 零训练纯后处理。默认关, 行为完全不变。
-    calibrate_ = std::getenv("KEV_CALIB") != nullptr && std::string(std::getenv("KEV_CALIB")) == "1";
-    if (calibrate_) {
-        std::fprintf(stderr, "kev_model: contextual calibration ON (KEV_CALIB=1)\n");
-    }
+    calibrate_ = false;
 
     // Pluggable backend: load by name (default "cpu"), then init it with the
     // same llama parameters the legacy single-module KevModel used.
@@ -89,26 +85,12 @@ bool KevModel::init(const KevModelOptions & opt, std::string * err) {
     bopt.n_batch           = opt.n_batch > 0 ? opt.n_batch : 512;    // legacy default 512
     bopt.n_ubatch          = opt.n_ubatch > 0 ? opt.n_ubatch : 256;  // legacy default 256
     bopt.n_outputs_max_per_seq = 128;         // legacy value
-    // Keep embeddings available by default for hidden-state modes. The opt-in
-    // binary-only experiment requests sparse logits instead of every token.
     bopt.embeddings        = 1;
-    const char * binary_mode = std::getenv("KEV_BINARY_SCORING");
-    const char * sparse_output = std::getenv("KEV_BINARY_NO_EMBEDDINGS");
-    const char * decide_mode = std::getenv("KEV_DECIDE");
-    const char * label_mode = std::getenv("KEV_LBL");
-    const std::string decide = decide_mode ? decide_mode : "";
-    const std::string label = label_mode ? label_mode : "";
-    if (binary_mode && std::string(binary_mode) == "1" &&
-        sparse_output && std::string(sparse_output) == "1" &&
-        decide != "hidden" && decide != "hidden_state" && decide != "decide" &&
-        label != "abcd" && label != "yn") {
-        bopt.embeddings = 0;
-        std::fprintf(stderr, "kev_model: binary sparse output enabled (embeddings=0)\n");
-    }
     bopt.lm_head           = 1;
     // MoE 专家 offload: 透传 n_gpu_layers 与 moe_offload(见 kev_backend.h)。
     bopt.n_gpu_layers      = opt.n_gpu_layers;
     bopt.moe_offload       = opt.moe_offload;
+    bopt.allow_selected_logits = opt.allow_selected_logits;
     if (!backend_->init(bopt, err)) return false;
 
     // B2: 批量调度器(仅在启用且后端支持单 ctx 多 seq decode 时创建)。单 worker 集中
@@ -275,37 +257,7 @@ void KevModel::release_scratch_slot(int seq) {
 }
 
 KevModel::ProbsResult KevModel::probs(const KevRequest & req, std::string * err) {
-    // 生成式 logits 判别主通道(logits 主线; 不再有 KEV 回退)。
-    // 调研实验: 用 KEV_DECIDE 启用 hidden 聚合判别通道(零训练), default 保持 logits。
-    //   "hidden"         : score[c] = cos(h_decide, h_cand[c])  决定向量 vs 各候选表示
-    //   "hidden_state"   : 先对 {state} 的 hidden 做注意力加权聚合 -> h_agg, 再
-    //                       score[c] = cos(h_agg, h_cand[c])(即'用注意力找相关内容再聚合')
-    const char * dec = std::getenv("KEV_DECIDE");
-    std::string m = dec ? dec : "";
-    if (m == "hidden" || m == "hidden_state") {
-        return probs_hidden(req, m == "hidden_state", err);
-    }
-    // 调研实验: kev 风格 system-one 读取(KEV_DECIDE=decide)。用 prompt 内 <decide> 位置的
-    // hidden 与每个选项 </o> 位置的 hidden 做零训练 cross-match(för fired 点积/余弦),
-    // 替代训过的 PointerHead(Wq/Wk)。对标 kev 的 _readout: head(h[decide], h[opt_closes]).
-    if (m == "decide") {
-        return probs_decide(req, err);
-    }
-    // 调研实验: 标签 token 打分 + 顺序轮换(KEV_LBL=abcd|yn, KEV_ROTATE=n)。默认 off。
-    const char * lb = std::getenv("KEV_LBL");
-    const std::string lmode = lb ? lb : "";
-    if (lmode == "abcd" || lmode == "yn") {
-        int rot = 1;
-        if (const char * rv = std::getenv("KEV_ROTATE")) { int r = std::atoi(rv); if (r >= 1) rot = r; }
-        return probs_label(req, lmode, rot, err);
-    }
-    // LLM2Jev-compatible path. It is opt-in so existing benchmark configs
-    // remain reproducible while the new path can be compared in isolation.
-    const char * binary = std::getenv("KEV_BINARY_SCORING");
-    if (binary && std::string(binary) == "1") {
-        return probs_binary(req, err);
-    }
-    return probs_logits(req, err);
+    return probs_binary(req, err);
 }
 
 bool KevModel::logits_channel_active() const {
@@ -387,56 +339,10 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
     if (Q == 0) { if (err && err->empty()) *err = "no questions"; return res; }
 
     const TokenFeeder tf = backend_->token_feeder();
-    // 调研实验(KEV_TEMPLATE=chatml): 把普通填空式模板包成 Qwen 系 ChatML, 让 'Answer:'/末尾
-    // 位置更接近"assistant 段起始"(而非可能触发 '<|im_start|>think 的纯文本'Answer:')。
-    // 仍保留 {instructions}/{options}/{state} 占位符, 使 render_prompt 与前缀缓存逻辑不变。
-    std::string tpl_eff = decision_.prompt_template;
-    const char * kev_tpl = std::getenv("KEV_TEMPLATE");
-    // 模板是否需要特殊 token 分词(parse_special=true)? 只有 ChatML 模板含 <|im_start|> 等需要。
-    bool tpl_special = false;
-    if (kev_tpl && std::string(kev_tpl) == "chatml") {
-        tpl_eff =
-            "<|im_start|>system\n你是严格按给定选项作答的判别器，只输出最终选项，绝不输出任何思考或推理过程。<|im_end|>\n"
-            "<|im_start|>user\n{instructions}\n[ {options} ]\n{state}<|im_end|>\n"
-            "<|im_start|>assistant\n";
-        tpl_special = true;
-    } else if (kev_tpl && std::string(kev_tpl) == "nothink") {
-        // 重启思考:=false 空思考块结构 —— 关闭思考, 让模型在 response 后直接作答。
-        // 注意 chat_template(enable_thinking=false) 产出: '<|im_start|>assistant\n thinking\n\n response\n\n'
-        tpl_eff =
-            "<|im_start|>system\n你是严格按给定选项作答的判别器，只输出最终选项，不要任何思考或解释。<|im_end|>\n"
-            "<|im_start|>user\n{instructions}\n[ {options} ]\n{state}<|im_end|>\n"
-            "<|im_start|>assistant\n thinking\n\n response\n\n";
-        tpl_special = true;
-    } else if (kev_tpl && std::string(kev_tpl) == "nothink2") {
-        // 收尾消融实证(N5): 空思考块后把 ` response\n\n` 的**多余换行**去掉、直接跟"答案："钉子,
-        // 首位 token 从空格变成答案(probe 实测 c5=A*、noul=否、score=非常 均顶到第1位)。
-        // 注意: 不可直接"user 后给答案:"(会重进 thinking 段), 必须保留空思考块 + 修正收尾。
-        tpl_eff =
-            "<|im_start|>system\n你是严格按给定选项作答的判别器，只输出最终选项，不要任何思考或解释。<|im_end|>\n"
-            "<|im_start|>user\n{instructions}\n[ {options} ]\n{state}<|im_end|>\n"
-            "<|im_start|>assistant\n thinking\n\n response\n答案：";
-        tpl_special = true;
-    }
-    const std::string & tpl = tpl_eff;
+    const std::string & tpl = decision_.prompt_template;
     const std::string & agg = decision_.aggregation;
     const int nv = backend_->vocab_n_tokens();
     if (nv <= 0) { if (err && err->empty()) *err = "vocab unavailable (read_logits unsupported or lm_head disabled)"; return res; }
-
-    // 调研实验(KEV_ANSWERLABEL): 选项标签化 + 答案位锁死(零训练)。
-    // 落实两个用户观点: (1) 不让 'Answer:' 后首 token 被解释/铺垫污染 → 强约束只能输出标签;
-    //                    (2) 比对的应是"选项(稳定标签)"而非"选项内容(description)"。
-    //  modenum: 把候选编号成 1..K, 模板改为"只输出编号", 候选 token 用数字标签。
-    //  modeyn : (noul) 候选 token 用 "No"/"Yes"(多选题评测共识 label word), 模板要求答 Yes/No。
-    // 默认 off, 行为完全不变。候选 token 由 q.keys[j] 换成标签 token, 但 probs 顺序仍按原候选
-    // (索引 0..K-1), 故 to_answers 的 key 映射不变。
-    const char * kev_al = std::getenv("KEV_ANSWERLABEL");
-    const std::string label_mode = kev_al ? kev_al : "";
-    const bool label_num = (label_mode == "num");
-    const bool label_yn  = (label_mode == "yn");
-    // ab: 把判断题(noul)改写成"A/B 二选一"的选择题(用户思路: 判断题=选项为是否的选择题),
-    // 候选 token 用单 token 的 'A'/'B'(读取更稳、天然多语言), probs 索引顺序不变 -> 无需重格式化。
-    const bool label_ab  = (label_mode == "ab");
 
     std::vector<std::vector<float>> probs(Q);
     std::vector<double> qms(Q, 0.0);
@@ -456,10 +362,9 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
         ~SlotGuard() { if (active) m->release_scratch_slot(seq); }
     } slot_guard{batched, my_slot, this};
     // 分词(共享 llama_vocab 非线程安全, 短锁串行; 非批处理也已持 compute_mutex_ 无需此锁但无害)。
-    // ChatML/关闭思考模板(tpl_special)需 parse_special=true 以识别 <|im_start|> 等特殊 token。
     auto tok = [&](const std::string & t) {
         std::lock_guard<std::mutex> lk(tokenizer_mutex_);
-        return kev::tokenize(tf, t, /*add_special=*/false, /*parse_special=*/tpl_special);
+        return kev::tokenize(tf, t, /*add_special=*/false, /*parse_special=*/false);
     };
 
     for (int k = 0; k < Q; ++k) {
@@ -467,33 +372,6 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
         const int K = (int) q.keys.size();
         if (K == 0) { if (err && err->empty()) *err = "question " + std::to_string(k) + ": no candidate keys"; return res; }
         std::string prompt = render_prompt(tpl, q, req, q.options);
-        // ---- 标签化模式: 用编号/YesNo 重建 prompt + 把候选 token 换成稳定标签 ----
-        std::vector<std::string> label_strs(K);   // 每个候选对应的打分标签文本
-        bool use_label = label_num || label_yn || label_ab;
-        if (use_label) {
-            // 判断是否 noul(2 选项, key=="false")——仅 yn/ab 模式限定 noul。
-            const bool is_noul = (K == 2) && (q.keys.size() == 2) && q.keys[0] == "false";
-            if ((label_yn || label_ab) && !is_noul) use_label = false;   // yn/ab 只对 noul 生效
-        }
-        if (use_label) {
-            if (label_ab) {
-                // 判断题 → A/B 选择题(用户思路)。保守映射保序: key0(false)="A"=不成立, key1(true)="B"=成立。
-                label_strs[0] = "A"; label_strs[1] = "B";
-                prompt = q.instr + "\n" + req.state +
-                         "\nA. 上述说法不成立\nB. 上述说法成立\n请只回答 A 或 B(不要输出其他任何内容或解释):\n答案:";
-            } else if (label_yn) {
-                label_strs[0] = "No"; label_strs[1] = "Yes";
-                prompt = q.instr + "\n" + req.state +
-                         "\n请只回答 Yes 或 No(不要输出其他任何内容或解释):\n答案:";
-            } else { // label_num
-                for (int j = 0; j < K; ++j) label_strs[j] = std::to_string(j + 1);
-                prompt = q.instr + "\n" + req.state +
-                         "\n请只回答下列选项的编号(只输出一个数字,不要其他任何内容或解释):\n";
-                for (int j = 0; j < K; ++j) prompt += std::to_string(j + 1) + ". " + q.options[j] + "\n";
-                prompt += "答案:";
-            }
-            use_label = true;
-        }
         std::vector<int32_t> P = tok(prompt);
         while (!P.empty() && P.back() < 0) P.pop_back();   // 剔除退化/占位
         const int32_t Lp = (int32_t) P.size();
@@ -504,10 +382,7 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
         std::vector<std::vector<int32_t>> cand_tok(K);
         std::vector<int32_t> cand_first(K, -1);
         for (int j = 0; j < K; ++j) {
-            // 默认: 候选 token = option 的 key(比对"选项内容/别名");
-            // 标签模式: 候选 token = 稳定标签("1"/"2"/"No"/"Yes"), 落实"比对选项而非内容"。
-            const std::string & cs = use_label ? label_strs[j] : q.keys[j];
-            cand_tok[j] = tok(cs);
+            cand_tok[j] = tok(q.keys[j]);
             cand_first[j] = cand_tok[j].empty() ? -1 : cand_tok[j][0];
         }
         std::vector<float> z(K, 0.0f);
@@ -522,7 +397,7 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
         const bool is_combo = (agg == "combo");
         const bool use_alias = (agg == "alias" || is_combo);
         bool apply_alias_override = false;
-        if (use_alias && !use_label) {
+        if (use_alias) {
             const bool is_noul_al = (K == 2 && q.keys[0] == "false" && q.keys[1] == "true");
             const bool is_score_al = (K >= 1 && q.keys[0] == "0" && q.keys.back() == std::to_string(K - 1));
             if (is_noul_al) {
@@ -566,13 +441,9 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
         // 公共前缀 token ids; 命中 = 某缓存槽存的整段前缀是请求 P 的前缀(公共前缀语义), 取最长者;
         // Dp = 该槽的完整存储前缀长度, 从 Dp 续算 tail(state+Answer)。这取代了旧的「候选 A/B 双路径」,
         // 且同任务连发(含相同报文)与跨 state 都能命中。
-        const bool want_prefix = !use_label && decision_.cache_prefix && backend_ && backend_->ok() && Lp >= 2;
-        // [TRACE] 诊断: 前缀缓存各环节(KEV_TRACE=1 时打印)。
-        const bool PFX_TRACE = std::getenv("KEV_TRACE") != nullptr && std::string(std::getenv("KEV_TRACE")) == "1";
+        const bool want_prefix = decision_.cache_prefix && backend_ && backend_->ok() && Lp >= 2;
         int Dp = -1;                       // 本问复用前缀长度(<0 = 不使用前缀缓存)
         int pseq = -1;                     // 前缀槽(base 之上); <0 = 无可用/未命中
-        std::string slot_hit = "miss";
-        int trace_lcp = 0;                 // [TRACE] 命中时复用长度(仅供诊断)
         if (want_prefix) {
             // B2(批处理): LRU prepare + 前缀 prefill 需跨请求串行(避免两请求并发 prefill 同一
             // 淘汰槽). 非批处理已在 compute_mutex_ 内, 无需额外锁(prefix_mutex_ 未呕由此保护).
@@ -599,11 +470,11 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
                     PrefixMatch pm = prefix_lru_.lookup(P, min_lcp);
                     if (pm.hit) {
                         // 命中: 某缓存槽存的整段前缀是 P 的前缀, 整体复用(长度 = 该槽存储长度)。
-                        Dp = pm.lcp; pseq = pm.seq; slot_hit = "HIT"; trace_lcp = pm.lcp;
+                        Dp = pm.lcp; pseq = pm.seq;
                     } else if ((int) Pg.size() >= min_lcp && pm.evict_seq >= 0) {
                         // 未命中: prefill 稳定公共前缀 Pg 到淘汰槽并登记为新 key; 当前请求也
                         // 从该前缀续算 tail(state+Answer), 避免多一次全量解码。
-                        Dp = (int) Pg.size(); slot_hit = "miss";
+                        Dp = (int) Pg.size();
                         std::vector<std::vector<float>> pre_lg;
                         if (decode_one_to_logits(Pg, 0, pm.evict_seq, /*copy_src=*/-1,
                                                  /*out_pos=*/{}, /*out_cands=*/{}, pre_lg, &err2)) {
@@ -627,14 +498,6 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
             }
         }
         const bool use_prefix = (Dp > 0) && (pseq >= 0) && (Dp < Lp);
-        if (PFX_TRACE) {
-            std::fprintf(stderr,
-                "[PFX][q=%d] Lp=%d want_prefix=%d min_lcp=%d lcp=%d Dp=%d pseq=%d slot=%s use_prefix=%d cachedPrefixes=%d\n",
-                k, (int)Lp, (int)want_prefix,
-                (want_prefix ? (decision_.min_lcp_tokens > 0 ? decision_.min_lcp_tokens : 1) : 0),
-                trace_lcp, Dp, pseq, slot_hit.c_str(), (int)use_prefix,
-                (int)prefix_lru_.contents().size());
-        }
         // 解码并读候选 logits(批处理: 经 BatchScheduler 单 worker + per-request my_slot,
         // 与并发请求合并进同一次 decode_multi_seq; 串行: compute_mutex_ + my_slot==scratch_seq_)。
         if (!keep) {
@@ -745,97 +608,11 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
                         z[j] = (float)(mx + std::log(s));
                         idx += (int) pool_id[j].size();
                     }
-                    // DC-PMI(arXiv:2104.08315): 减去每个候选的"内容无关先验"logit。
-                    // 先验 = 用中性 prompt(空 instructions + 空 state) 读同一批别名 token 的 logit。
-                    // 作用: 抵消 surface-form / 格式偏好(模型天然更想说 true/否/是 等), 让分数只反映
-                    // "与本题相关的证据", 直接针对"模型说否但 key 是 false"这类错位。
-                    if (std::getenv("KEV_PMI")) {
-                        std::string neutral = render_prompt(tpl, q, req, q.options);
-                        // 构造中性 prompt: 同模板但 instructions/state 置空
-                        {
-                            KevQuestion qn = q; qn.instr = "";
-                            std::string np = render_prompt(tpl, qn, req, q.options);
-                            // state 置空: render_prompt 用 req.state, 这里构造一个替身 request
-                            KevRequest rn = req; rn.state = "";
-                            np = render_prompt(tpl, qn, rn, q.options);
-                            neutral = np;
-                        }
-                        std::vector<int32_t> PN = tok(neutral);
-                        while (!PN.empty() && PN.back() < 0) PN.pop_back();
-                        if (!PN.empty()) {
-                            std::vector<std::vector<int32_t>> one_cand2(1, all_alias_tok);
-                            std::vector<std::vector<float>> lg2;
-                            std::string e6;
-                            if (decode_one_to_logits(PN, 0, scratch_seq_, -1, {Lp - 1}, one_cand2, lg2, &e6)
-                                && !lg2.empty() && !lg2[0].empty()) {
-                                int idx2 = 0;
-                                for (int j = 0; j < K; ++j) {
-                                    double mx = -1e30;
-                                    for (size_t p = 0; p < pool_id[j].size(); ++p) mx = std::max(mx, (double) lg2[0][idx2 + p]);
-                                    double s = 0;
-                                    for (size_t p = 0; p < pool_id[j].size(); ++p) s += std::exp((double) lg2[0][idx2 + p] - mx);
-                                    double prior = mx + std::log(s);
-                                    z[j] = (float)(z[j] - prior);
-                                    idx2 += (int) pool_id[j].size();
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
 
-        // ===== 多模板集成(零训练, 推理期): KEV_ENSEMBLE_TPL="tplA|||tplB|||tplC" =====
-        // 动机: 实测 35B 的 noul 错题**全部**落在低置信中间带(prob(true) 0.17~0.45), 正确题
-        // 要么 <0.16 要么 >0.51 —— 错的是"读数在边界"的题。对同一题用多个等价模板各读一次并
-        // 平均 z, 可摊平原读数的噪声, 把边界题推向正确一侧。纯推理期, 不训练任何参数。
-        // 模板用 '|||' 分隔; 每个模板的占位符约定同 prompt_template; 第一个模板与主模板一起参与平均。
-        if (use_alias && apply_alias_override && std::getenv("KEV_ENSEMBLE_TPL")) {
-            std::string ens = std::getenv("KEV_ENSEMBLE_TPL");
-            std::vector<std::string> tpls; tpls.push_back(tpl);   // 主模板
-            size_t p0 = 0;
-            while (p0 < ens.size()) {
-                size_t p1 = ens.find("|||", p0);
-                if (p1 == std::string::npos) p1 = ens.size();
-                std::string t2 = ens.substr(p0, p1 - p0);
-                // 把字面 "\n" 还原成换行(便于在 env 里写多行模板)
-                std::string fixed; for (size_t i = 0; i < t2.size(); ++i) {
-                    if (t2[i] == '\\' && i + 1 < t2.size() && t2[i + 1] == 'n') { fixed += '\n'; ++i; }
-                    else fixed += t2[i];
-                }
-                if (!fixed.empty()) tpls.push_back(fixed);
-                p0 = p1 + 3;
-            }
-            if (tpls.size() >= 2) {
-                std::vector<float> zsum(K, 0.0f);
-                int nread = 0;
-                for (size_t ti = 0; ti < tpls.size(); ++ti) {
-                    std::string pr2 = render_prompt(tpls[ti], q, req, q.options);
-                    std::vector<int32_t> P2 = tok(pr2);
-                    while (!P2.empty() && P2.back() < 0) P2.pop_back();
-                    if (P2.empty()) continue;
-                    std::vector<std::vector<int32_t>> one_cand2(1, all_alias_tok);
-                    std::vector<std::vector<float>> lg2; std::string e7;
-                    bool ok2 = decode_one_to_logits(P2, 0, my_slot, -1, { (int) P2.size() - 1 }, one_cand2, lg2, &e7);
-                    if (!ok2 || lg2.empty() || lg2[0].empty()) continue;
-                    int idx2 = 0;
-                    for (int j = 0; j < K; ++j) {
-                        double mx = -1e30;
-                        for (size_t q2 = 0; q2 < pool_id[j].size(); ++q2) mx = std::max(mx, (double) lg2[0][idx2 + q2]);
-                        double s = 0;
-                        for (size_t q2 = 0; q2 < pool_id[j].size(); ++q2) s += std::exp((double) lg2[0][idx2 + q2] - mx);
-                        zsum[j] += (float)(mx + std::log(s));
-                        idx2 += (int) pool_id[j].size();
-                    }
-                    ++nread;
-                }
-                if (nread >= 2) {
-                    for (int j = 0; j < K; ++j) z[j] = zsum[j] / (float) nread;
-                }
-            }
-        }
-
-        // 上下文校准(KEV_CALIB=1): softmax 前减去该候选集的系统性先验偏置 z'[c]=z[c]-z_bias[c]。
+        // 上下文校准: softmax 前减去该候选集的系统性先验偏置。
         if (calibrate_) apply_calibration(q, z);
         softmax_scaled(z, decision_.temperature, probs[k]);
         qms[k] = now_ms() - tq0;
@@ -847,11 +624,7 @@ KevModel::ProbsResult KevModel::probs_logits(const KevRequest & req, std::string
     return res;
 }
 
-// Experimental binary scoring inspired by LLM2Jev.
-// Each structured candidate is converted into an independent binary prompt;
-// the next-token logits for the literal single-token labels "no" and "yes"
-// are normalized exactly like LLM2Jev. The returned rows remain grouped by
-// question so the existing systemone assembler can produce choice/score/noul.
+// Score choice and score using letter logits; large choices and noul use no/yes.
 KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string * err) {
     ProbsResult res;
     const int Q = (int) req.questions.size();
@@ -879,8 +652,6 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
     }
     const int32_t no_id = no_tokens[0];
     const int32_t yes_id = yes_tokens[0];
-    const bool mix_previous = std::getenv("KEV_BINARY_TWO_POS") &&
-                              std::string(std::getenv("KEV_BINARY_TWO_POS")) == "1";
     std::vector<std::vector<float>> probs(Q);
     std::vector<double> row_ms(Q, 0.0);
     for (int qi = 0; qi < Q; ++qi) {
@@ -892,11 +663,11 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
         }
         const double t0 = now_ms();
 
-        // 字母 logit 模式(KEV_BINARY_LETTER=1): 一条 prompt, 读 A/B/C… 大写标签
-        // token 的 logit, 对标签集 softmax 作为候选概率。完整 LM head 或
-        // KEV_SELECTED_LM_HEAD=1 的缓存 A..Z 行点积均可(后端自动选择)。
-        // 注意: 必须在 binary prompt count 校验之前(此模式 binary_messages 只有 1 条)。
         if (q.letter_choice) {
+            if (K > 26 || q.binary_messages.size() != 1) {
+                if (err && err->empty()) *err = "question " + std::to_string(qi) + ": invalid letter scoring inputs";
+                return ProbsResult{};
+            }
             std::string prompt;
             if (!backend_->render_chat(
                     "Evaluate the question using the context as evidence. "
@@ -920,7 +691,7 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
             res.input_tokens += (int64_t) P.size();
             std::vector<int32_t> letter_ids((size_t) K, -1);
             for (int j = 0; j < K; ++j) {
-                const auto t = tok(std::string(1, (char) ('A' + (j % 26))));
+                const auto t = tok(std::string(1, (char) ('A' + j)));
                 if (t.size() != 1) {
                     if (err && err->empty()) *err = "letter scoring requires single-token A..Z labels at question "
                         + std::to_string(qi) + " label " + std::to_string(j);
@@ -975,7 +746,7 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
             }
             auto & P = prompts[j];
             P = tok(prompt, true);
-            if (P.empty() || (mix_previous && P.size() < 2)) {
+            if (P.empty()) {
                 if (err && err->empty()) *err = "question " + std::to_string(qi) + ": empty binary prompt";
                 return ProbsResult{};
             }
@@ -992,13 +763,10 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
         // Sequence 0 is reserved for this request-local prefix. The binary
         // compute lock keeps it alive until every copied continuation finishes.
         size_t prefix_len = 0;
-        const char * no_prefix = std::getenv("KEV_BINARY_NO_PREFIX_REUSE");
-        const char * noncausal = std::getenv("KEV_NONCAUSAL");
-        if (task_count > 1 && !(no_prefix && std::string(no_prefix) == "1") &&
-            !(noncausal && noncausal[0] == '1')) {
-            prefix_len = prompts[0].size() - (mix_previous ? 2 : 1);
+        if (task_count > 1) {
+            prefix_len = prompts[0].size() - 1;
             for (int j = 1; j < task_count; ++j) {
-                prefix_len = std::min(prefix_len, prompts[j].size() - (mix_previous ? 2 : 1));
+                prefix_len = std::min(prefix_len, prompts[j].size() - 1);
                 size_t i = 0;
                 while (i < prefix_len && prompts[0][i] == prompts[j][i]) ++i;
                 prefix_len = i;
@@ -1020,7 +788,6 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
             const auto & P = prompts[j];
             std::vector<int32_t> tail(P.begin() + prefix_len, P.end());
             std::vector<int32_t> positions;
-            if (mix_previous) positions.push_back((int32_t) tail.size() - 2);
             positions.push_back((int32_t) tail.size() - 1);
             std::vector<std::vector<int32_t>> out_cands(positions.size(), {no_id, yes_id});
             std::vector<std::vector<float>> logits;
@@ -1052,8 +819,7 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
                 const double delta = std::max(-80.0, std::min(80.0, (double) yes_logit - (double) no_logit));
                 probabilities.push_back(1.0 / (1.0 + std::exp(-delta)));
             }
-            raw[j] = (float) (mix_previous ? 0.25 * probabilities[0] + 0.75 * probabilities[1]
-                                           : probabilities[0]);
+            raw[j] = (float) probabilities[0];
         }
 
         // Normalize candidate yes probabilities like LLM2Jev's assembler.
@@ -1076,7 +842,7 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
     return res;
 }
 
-// ---- 调研实验: 标签 token 打分 + 顺序轮换(零训练, KEV_LBL=abcd|yn + KEV_ROTATE=n) ----
+// ---- 调研实验: 标签 token 打分 + 顺序轮换 ----
 // 落实用户两条思路(合成)：
 //   思路A: 构造"答案可被直接输出"的约束 prompt —— 选项统一成可直接输出的标签 token
 //          (choice→A/B/C…, noul→否/是, score→1..L); 打分只读这些标签 token 的 logit,
@@ -1245,7 +1011,7 @@ void hidden_state_span(const std::string & tpl, const KevQuestion & q, const Kev
 }
 } // namespace
 
-// ===== 调研实验: kev 风格 system-one 读取(零训练, KEV_DECIDE=decide) =====
+// ===== 调研实验: kev 风格 system-one 读取 =====
 // 对标 kev.model.PointerHead 的 _readout(backbone hidden, no generation):
 //   z[k] = head(h[decide_idx], h[opt_idx])  即"决定位 hidden"与"各选项闭合位 hidden"的 cross-match。
 // kev 用训过的 Wq/Wk 投影(4B LoRA 达 ~90%)。本函数用零训练相似度替代 Wq/Wk:
@@ -1320,9 +1086,7 @@ KevModel::ProbsResult KevModel::probs_decide(const KevRequest & req, std::string
         // 精确法: 逐片 tokenize, 记录每个选项闭合标记(<|box_end|>)与 decide(<|fim_suffix|>) 的绝对位置。
         // 结构(对齐 kev encode): [<|fim_prefix|> state] 每问 [<|fim_middle|> instr
         //   <|box_start|> opt0 <|box_end|> ... <|box_start|> optK-1 <|box_end|> <|fim_suffix|>]
-        // 决策映射公式(零训练, KEV_FORMULA 选一个) —— 提前声明, 供下面的读取分支使用。
-        const char * kf = std::getenv("KEV_FORMULA");
-        const std::string formula = kf ? kf : "dc";
+        const std::string formula = "dc";
         // 用带 parse_special=true 的分词(识别 <|box_start|> 等特殊 token)。
         auto toksp = [&](const std::string & t){
             std::vector<int32_t> v;
@@ -1341,9 +1105,6 @@ KevModel::ProbsResult KevModel::probs_decide(const KevRequest & req, std::string
         // [<|fim_middle|>] instr  <|box_start|> opt <|box_end|> ...  <|fim_suffix|>
         app("<|fim_middle|>");
         app(q.instr);
-        // 调研实验(KEV_READPOS=instr): instr 末 token 的位置 —— **选项出现之前**的读点,
-        // 理论上不被选项集污染。instr 为空时退化为 <|fim_middle|> 标记本身, 仍是合法位置。
-        const int32_t instr_last_pos = (int32_t) all.size() - 1;
         for (int j = 0; j < K; ++j) {
             app("<|box_start|>");
             // 选项文本: 用选项内容(kev 传的是描述), 而非 key
@@ -1368,28 +1129,19 @@ KevModel::ProbsResult KevModel::probs_decide(const KevRequest & req, std::string
         if (L2 == 0) { if (err && err->empty()) *err = "empty built prompt"; return res; }
         (void)L2;
 
-        // 调研实验(KEV_READPOS=instr): 在同一批 decode 里额外读 instr 末位置(选项之前),
-        // 用于与 decide_pos(选项之后) 做单变量 cos 对照 —— 一次前向拿两个位置, 延迟不变。
-        const char * rp = std::getenv("KEV_READPOS");
-        const bool read_instr_pos = rp && std::string(rp) == "instr";
-
         // 读 decide 与各 opt 位置的 hidden(同一批 decode, 多个 out_pos)。
         std::vector<int32_t> out_pos; out_pos.push_back(decide_pos);
         for (int j = 0; j < K; ++j) if (opt_end_pos[j] >= 0) out_pos.push_back(opt_end_pos[j]);
-        const int extra_slot = read_instr_pos ? (int) out_pos.size() : -1;   // instr 位追加在末尾
-        if (read_instr_pos) out_pos.push_back(instr_last_pos);
         std::vector<std::vector<float>> hh;
         std::string e2;
         if (!decode_one_to_hidden(all, 0, scratch_seq_, -1, out_pos, hh, &e2)) {
             if (err && err->empty()) *err = e2; return res;
         }
-        const int need_rows = 1 + K + (read_instr_pos ? 1 : 0);
+        const int need_rows = 1 + K;
         if ((int) hh.size() < need_rows) { if (err && err->empty()) *err = "decide readout: not enough hidden rows"; return res; }
         std::vector<float> h_decide = hh[0];
         std::vector<std::vector<float>> h_opts(K);
         for (int j = 0; j < K; ++j) h_opts[j] = hh[1 + j];
-        std::vector<float> h_instr = (extra_slot >= 0 && extra_slot < (int) hh.size())
-                                     ? hh[extra_slot] : std::vector<float>();
         // formula=="iso": 逐选项隔离解码(近似 kev 的 option_isolation, 零训练结构红利)。
         // 每个选项单独 decode: [<|fim_prefix|> state][<|fim_middle|> instr][<|box_start|> opt_j <|box_end|>]
         //   → 读该 <|box_end|> 位置 hidden 作为 h_opt[j]。选项互不可见 => 置换不变、消除位置偏好。
@@ -1463,43 +1215,6 @@ KevModel::ProbsResult KevModel::probs_decide(const KevRequest & req, std::string
             }
         }
 
-        // ---- 监督反推用: 导出 hidden(KEV_DUMP_HIDDEN=<前缀>) ----
-        // 写 <前缀>.bin(每问: [h_decide(n_embd), h_opt0..h_optK-1 各 n_embd] float32)
-        // 与 <前缀>.jsonl(每行: qtype/keys/state/instr)。供 Python 侧用正确答案学映射头。
-        if (const char * dump = std::getenv("KEV_DUMP_HIDDEN")) {
-            std::string bp = dump; std::string jp = std::string(dump) + ".jsonl";
-            {
-                // decide 通道整体在 compute_mutex_ 下串行, 文件追加无并发竞争。
-                FILE * fb = std::fopen((bp + ".bin").c_str(), "ab");
-                if (fb) {
-                    std::fwrite(h_decide.data(), sizeof(float), h_decide.size(), fb);
-                    for (int j = 0; j < K; ++j) std::fwrite(h_opts[j].data(), sizeof(float), h_opts[j].size(), fb);
-                    // 调研实验(KEV_READPOS=instr): 追加 instr 末位置向量, 供同通道 cos 对照。
-                    // 追加在每条记录末尾, 写满 n_embd 个 float; 不开开关时不写, 格式不变。
-                    if (read_instr_pos && (int) h_instr.size() == n_embd)
-                        std::fwrite(h_instr.data(), sizeof(float), h_instr.size(), fb);
-                    std::fclose(fb);
-                }
-                FILE * fj = std::fopen(jp.c_str(), "a");
-                if (fj) {
-                    std::string line = "{\"qtype\":\"" + std::string(K == 2 && q.keys[0] == "false" ? "noul" : (q.keys[0] == "0" ? "score" : "choice")) +
-                        "\",\"n_embd\":" + std::to_string(n_embd) + ",\"K\":" + std::to_string(K) + ",\"keys\":[";
-                    for (int j = 0; j < K; ++j) { line += "\"" + q.keys[j] + "\""; if (j + 1 < K) line += ","; }
-                    line += "],\"opts\":[";
-                    for (int j = 0; j < K; ++j) {
-                        std::string o = (j < (int) q.options.size()) ? q.options[j] : "";
-                        std::string e; for (char ch : o) { if (ch == '"' || ch == '\\') e += '\\'; e += ch; }
-                        line += "\"" + e + "\""; if (j + 1 < K) line += ",";
-                    }
-                    line += "],\"instr\":\"";
-                    { std::string e; for (char ch : q.instr) { if (ch == '"' || ch == '\\') e += '\\'; e += ch; } line += e; }
-                    line += "\"}\n";
-                    std::fwrite(line.data(), 1, line.size(), fj);
-                    std::fclose(fj);
-                }
-            }
-        }
-
         // 去共同方向(各候选句的通用残差流方向)再做 cos。
         std::vector<float> centroid(n_embd, 0.0f);
         int filled = 0;
@@ -1544,31 +1259,8 @@ KevModel::ProbsResult KevModel::probs_decide(const KevRequest & req, std::string
             }
         }
 
-        // 决策映射公式(零训练, KEV_FORMULA 选一个) —— formula 已在上面声明。
-        // 若是 formula=="ph": 用 kev 训练出的 PointerHead(Wq/Wk) 打分(早期 kevcpp 逻辑)。
+        // PointerHead state remains empty with the default decision formula.
         static std::vector<float> PH_Wq, PH_bq, PH_Wk, PH_bk; static int PH_din=0, PH_dproj=0; static float PH_scale=1.f;
-        static bool PH_tried=false;
-        if (formula == "ph" && !PH_tried) {
-            PH_tried = true;
-            const char * hp = std::getenv("KEV_HEAD");
-            if (hp && *hp) {
-                std::ifstream f(hp, std::ios::binary); char magic[4]={0,0,0,0};
-                if (f && f.read(magic,4) && std::memcmp(magic,"KEVH",4)==0) {
-                    auto r32=[&f](int32_t&v){f.read((char*)&v,4);return f.good();};
-                    auto rf32=[&f](float&v){f.read((char*)&v,4);return f.good();};
-                    auto rfn=[&f](float*p,size_t n){f.read((char*)p,(std::streamsize)(n*4));return f.good();};
-                    int32_t di=0,dp=0; float T=1.f;
-                    if (r32(di)&&r32(dp)&&rf32(T)&&di>0&&dp>0){
-                        PH_din=di; PH_dproj=dp; PH_scale=1.0f/std::sqrt((float)dp);
-                        PH_Wq.resize(dp*di); PH_bq.resize(dp); PH_Wk.resize(dp*di); PH_bk.resize(dp);
-                        bool ok = rfn(PH_Wq.data(),PH_Wq.size())&&rfn(PH_bq.data(),PH_bq.size())
-                               && rfn(PH_Wk.data(),PH_Wk.size())&&rfn(PH_bk.data(),PH_bk.size());
-                        std::fprintf(stderr,"kev_head: loaded %s din=%d dproj=%d ok=%d\n", hp,di,dp,(int)ok);
-                    } else std::fprintf(stderr,"kev_head: bad header\n");
-                    f.close();
-                }
-            }
-        }
         auto dotp = [&](const std::vector<float> & a, const std::vector<float> & b){
             if (a.size() != b.size()) return 0.0f; double s=0; for (size_t i=0;i<a.size();++i) s+=(double)a[i]*b[i]; return (float)s; };
 
@@ -1581,10 +1273,7 @@ KevModel::ProbsResult KevModel::probs_decide(const KevRequest & req, std::string
             for (int j = 0; j < K; ++j) z[j] = tf_z[j];
         } else if (formula == "dc") {
             // decide-cos: cos(h_decide - c, h_opt[j] - c)  (kev 无训版)
-            // 调研实验(KEV_READPOS=instr): 若已读到 instr 末位置, 改用它作为 query。
-            // 默认(read_instr_pos=false)行为与原来完全一致。
-            const std::vector<float> & h_query = (read_instr_pos && (int) h_instr.size() == n_embd)
-                                                 ? h_instr : h_decide;
+            const std::vector<float> & h_query = h_decide;
             for (int j = 0; j < K; ++j) {
                 if ((int) h_opts[j].size() != n_embd || (int) h_query.size() != n_embd) { z[j] = 0.0f; continue; }
                 std::vector<float> qc(n_embd), kc(n_embd);
@@ -1781,26 +1470,7 @@ KevModel::ProbsResult KevModel::probs_hidden(const KevRequest & req, bool use_st
     if (Q == 0) { if (err && err->empty()) *err = "no questions"; return res; }
 
     const TokenFeeder tf = backend_->token_feeder();
-    // 路径1 实验: hidden 语义相似度匹配 + (可选)关闭思考/修正收尾模板。
-    // 当 KEV_TEMPLATE=nothink2 时, 让 hidden 通道也用 ChatML 修正收尾模板( response\n答案：),
-    // 使 Lp-1 位置的 hidden 对应"关闭思考后首 token=答案"的答案位, 且 parse_special=true。
-    std::string tpl = decision_.prompt_template;
-    bool tpl_special = false;
-    {
-        const char * kt = std::getenv("KEV_TEMPLATE");
-        const std::string ks = kt ? kt : "";
-        if (ks == "nothink2") {
-            tpl = "<|im_start|>system\n你是严格按给定选项作答的判别器，只输出最终选项，不要任何思考或解释。<|im_end|>\n"
-                  "<|im_start|>user\n{instructions}\n[ {options} ]\n{state}<|im_end|>\n"
-                  "<|im_start|>assistant\n thinking\n\n</think>\n答案：";
-            tpl_special = true;
-        } else if (ks == "nothink") {
-            tpl = "<|im_start|>system\n你是严格按给定选项作答的判别器，只输出最终选项，不要任何思考或解释。<|im_end|>\n"
-                  "<|im_start|>user\n{instructions}\n[ {options} ]\n{state}<|im_end|>\n"
-                  "<|im_start|>assistant\n thinking\n\n</think>\n\n";
-            tpl_special = true;
-        }
-    }
+    const std::string & tpl = decision_.prompt_template;
     const int n_embd = backend_->model_n_embd();
     if (n_embd <= 0) { if (err && err->empty()) *err = "hidden channel unavailable (embeddings disabled)"; return res; }
 
@@ -1808,7 +1478,7 @@ KevModel::ProbsResult KevModel::probs_hidden(const KevRequest & req, bool use_st
     std::lock_guard<std::mutex> lock(compute_mutex_);
     auto tok = [&](const std::string & t) {
         std::lock_guard<std::mutex> lk(tokenizer_mutex_);
-        return kev::tokenize(tf, t, /*add_special=*/false, /*parse_special=*/tpl_special);
+        return kev::tokenize(tf, t, /*add_special=*/false, /*parse_special=*/false);
     };
 
     std::vector<std::vector<float>> probs(Q);
@@ -1974,12 +1644,6 @@ std::vector<float> KevModel::estimate_answer_bias(const std::vector<std::string>
 
 void KevModel::apply_calibration(const KevQuestion & q, std::vector<float> & z) {
     if (q.keys.empty() || z.size() != q.keys.size()) return;
-    // 校准强度 scale(KEV_CALIB_SCALE, 默认 1.0)。z'[c] = (z[c]-z_bias[c])*scale。
-    // scale>1 放大偏置扣减的相对分离(置信度锐化); 不改 sign, 仅放大已有分离。
-    static const float calib_scale = []() {
-        const char * s = std::getenv("KEV_CALIB_SCALE");
-        return (s && *s) ? (float) std::atof(s) : 1.0f;
-    }();
     // 缓存键 = 候选 key 列表 + 模板 + 聚合方式(同一"答案空间"共用一份偏置)。
     std::string key = decision_.prompt_template + "|" + decision_.aggregation + "|";
     for (const auto & k : q.keys) { key += k; key += "\x1f"; }
@@ -1987,17 +1651,11 @@ void KevModel::apply_calibration(const KevQuestion & q, std::vector<float> & z) 
     if (it == calib_cache_.end()) {
         std::vector<float> bias = estimate_answer_bias(q.keys);
         it = calib_cache_.emplace(key, std::move(bias)).first;
-        const bool TR = std::getenv("KEV_TRACE") != nullptr && std::string(std::getenv("KEV_TRACE")) == "1";
-        if (TR && !q.keys.empty()) {
-            std::string ks; for (const auto & k : q.keys) ks += (ks.empty() ? "" : ",") + k;
-            std::string bs; for (size_t i = 0; i < it->second.size(); ++i) { char b[24]; std::snprintf(b, sizeof b, "%.2f", it->second[i]); bs += (i ? "," : "") + std::string(b); }
-            std::fprintf(stderr, "[CALIB] bias(%s) = [%s]\n", ks.c_str(), bs.c_str());
-        }
     }
     const auto & bias = it->second;
     if (bias.size() != z.size()) return;
     for (size_t c = 0; c < z.size(); ++c) {
-        z[c] = (z[c] - bias[c]) * calib_scale;   // z'[c]; softmax 在调用方随后施加。
+        z[c] = (z[c] - bias[c]) * 1.0f;
     }
 }
 

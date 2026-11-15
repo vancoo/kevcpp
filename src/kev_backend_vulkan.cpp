@@ -25,6 +25,7 @@
 #include "kev_backend.h"
 
 #include "kev_backend_moe.h"
+#include "kev_backend_selected_logits.h"
 #include "kev_chat_data.h"
 
 #include "llama.h"
@@ -65,13 +66,13 @@ struct KevVulkanBackend {
     bool                  selected_output_all = false;
     llama_token           selected_tokens[2] = { LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL };
     std::vector<float>    selected_rows[2];
-    // KEV_BINARY_LETTER=1: single-token A..Z rows so letter scoring can also run
-    // with the full LM head GEMM disabled (letter_tokens[i]==-1 = unavailable).
-    llama_token           letter_tokens[26] = {};
+    llama_token           letter_tokens[26];
     std::vector<float>    letter_rows[26];
     std::vector<int8_t>   selected_outputs;
     // MoE expert offload: tensor_buft_overrides 数组须覆盖 model 生命周期。
     std::vector<llama_model_tensor_buft_override> moe_overrides_;
+
+    KevVulkanBackend() { std::fill_n(letter_tokens, 26, LLAMA_TOKEN_NULL); }
 };
 
 KevVulkanBackend * as_vulkan(kev_backend_t * b) {
@@ -80,24 +81,6 @@ KevVulkanBackend * as_vulkan(kev_backend_t * b) {
 
 void write_err(char * err, size_t cap, const std::string & msg) {
     if (err && cap) std::snprintf(err, cap, "%s", msg.c_str());
-}
-
-bool selected_output_valid(const KevVulkanBackend * kb, int32_t out_idx) {
-    if (out_idx >= 0) {
-        return (size_t) out_idx < kb->selected_outputs.size() && kb->selected_outputs[(size_t) out_idx] != 0;
-    }
-    int64_t count = 0;
-    for (int8_t output : kb->selected_outputs) count += output != 0;
-    return -(int64_t) out_idx <= count;
-}
-
-void selected_record_outputs(KevVulkanBackend * kb, const llama_batch & batch, int result) {
-    if (!kb->selected_lm_head) return;
-    kb->selected_outputs.clear();
-    if (result == 0) {
-        if (kb->selected_output_all) kb->selected_outputs.assign((size_t) batch.n_tokens, 1);
-        else kb->selected_outputs.assign(batch.logits, batch.logits + batch.n_tokens);
-    }
 }
 
 // llama.cpp/ggml log bridge (mirror of kev_backend_cpu.cpp): host is llama-free,
@@ -134,36 +117,6 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     if (kb->ctx || kb->model) { write_err(err, err_cap, "backend already initialized"); return 1; }
     if (!p || !p->model_path) { write_err(err, err_cap, "model_path required"); return 1; }
 
-    const char * selected = std::getenv("KEV_SELECTED_LM_HEAD");
-    kb->selected_lm_head = selected && std::strcmp(selected, "1") == 0;
-    if (kb->selected_lm_head) {
-        if (!p->lm_head) {
-            write_err(err, err_cap, "selected LM head requires logits output");
-            return 1;
-        }
-        const char * binary = std::getenv("KEV_BINARY_SCORING");
-        const char * two_pos = std::getenv("KEV_BINARY_TWO_POS");
-        const char * decide = std::getenv("KEV_DECIDE");
-        const char * label = std::getenv("KEV_LBL");
-        if (!binary || std::strcmp(binary, "1") != 0 ||
-            (two_pos && std::strcmp(two_pos, "1") == 0)) {
-            write_err(err, err_cap, "selected LM head requires KEV_BINARY_SCORING=1 and rejects KEV_BINARY_TWO_POS=1");
-            return 1;
-        }
-        // Note: KEV_BINARY_LETTER=1 is fully compatible — letter scoring reads the
-        // cached A..Z rows extracted below via the same hidden-state dot product.
-        if ((decide && (std::strcmp(decide, "hidden") == 0 || std::strcmp(decide, "hidden_state") == 0 ||
-                        std::strcmp(decide, "decide") == 0)) ||
-            (label && (std::strcmp(label, "abcd") == 0 || std::strcmp(label, "yn") == 0))) {
-            write_err(err, err_cap, "selected LM head requires the binary scoring path");
-            return 1;
-        }
-        if (p->lora_path && p->lora_path[0] != '\0' && !p->lora_premerged) {
-            write_err(err, err_cap, "selected LM head does not support dynamic LoRA");
-            return 1;
-        }
-    }
-
     llama_backend_init();
 
     // Host is llama-free; log filter installed here inside the single-llama module.
@@ -186,24 +139,9 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     // 全权重在内存, --moe-mode ram 无需 override 即达成"加载到内存"; 离散 GPU(CUDA/Metal)上该
     // override 是 llama.cpp 官方 --n-cpu-moe 同机制, 可在验证后再放开。
     if (p->moe_offload && ng != 0 && kev_backend_moe::model_has_expert_tensors(p->model_path)) {
-        // 实测门槛: 默认在 UMA Vulkan 上不启用(会原生崩溃)。若显式用 KEV_GPU_MOE_OVERRIDE=1
-        // 强制放开, 则真正对专家设置 tensor_buft_overrides(离散 GPU 语义), 用于实证本机制。
-        const bool force_override = std::getenv("KEV_GPU_MOE_OVERRIDE") != nullptr;
-        if (!force_override) {
-            std::fprintf(stderr,
-                "[kev] WARN: --moe-mode ram (MoE experts to host RAM) is not applied on the Vulkan "
-                "backend (tensor_buft_overrides triggers a native crash on this UMA Vulkan device). "
-                "Experts stay on-device. Set KEV_GPU_MOE_OVERRIDE=1 to force-enable for validation. "
-                "Or use the cpu backend (--backend cpu) for host-RAM expert offload.\n");
-        } else {
-            kb->moe_overrides_ = kev_backend_moe::build_moe_overrides(p->moe_offload, ng, p->model_path);
-            if (!kb->moe_overrides_.empty()) {
-                mparams.tensor_buft_overrides = kb->moe_overrides_.data();
-                std::fprintf(stderr,
-                    "[kev] --moe-mode ram FORCE-ENABLED (KEV_GPU_MOE_OVERRIDE=1): MoE experts routed "
-                    "to host RAM via tensor_buft_overrides.\n");
-            }
-        }
+        std::fprintf(stderr,
+            "[kev] WARN: --moe-mode ram is not applied on the Vulkan backend because "
+            "tensor_buft_overrides can crash on UMA devices. Experts stay on-device.\n");
     } else {
         kb->moe_overrides_ = kev_backend_moe::build_moe_overrides(p->moe_offload, ng, p->model_path);
         if (!kb->moe_overrides_.empty()) {
@@ -215,63 +153,7 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     kb->vocab = llama_model_get_vocab(kb->model);
     kb->n_embd = llama_model_n_embd(kb->model);
 
-    if (kb->selected_lm_head) {
-        char arch[32] = {};
-        const int32_t arch_len = llama_model_meta_val_str(kb->model, "general.architecture", arch, sizeof(arch));
-        if (arch_len != 6 || std::strcmp(arch, "qwen35") != 0) {
-            write_err(err, err_cap, "selected LM head supports only the qwen35 dense architecture");
-            return 1;
-        }
-        if (!kb->vocab || kb->n_embd <= 0 || llama_model_n_embd_out(kb->model) != kb->n_embd) {
-            write_err(err, err_cap, "selected LM head requires a valid vocabulary and matching embedding dimensions");
-            return 1;
-        }
-        const char * labels[2] = { "no", "yes" };
-        for (int i = 0; i < 2; ++i) {
-            llama_token token = LLAMA_TOKEN_NULL;
-            const int32_t n = llama_tokenize(kb->vocab, labels[i], (int32_t) std::strlen(labels[i]),
-                                             &token, 1, /*add_special=*/false, /*parse_special=*/false);
-            if (n != 1 || token < 0 || token >= llama_vocab_n_tokens(kb->vocab)) {
-                write_err(err, err_cap, "selected LM head requires distinct single-token no/yes labels");
-                return 1;
-            }
-            kb->selected_tokens[i] = token;
-        }
-        std::fprintf(stderr, "[kev] selected LM head enabled: no=%d yes=%d, rows=%d F32 values\n",
-                     kb->selected_tokens[0], kb->selected_tokens[1], kb->n_embd);
-        if (kb->selected_tokens[0] == kb->selected_tokens[1]) {
-            write_err(err, err_cap, "selected LM head requires distinct single-token no/yes labels");
-            return 1;
-        }
-        for (int i = 0; i < 2; ++i) {
-            kb->selected_rows[i].resize((size_t) kb->n_embd);
-            if (llama_model_get_output_row(kb->model, kb->selected_tokens[i],
-                                           kb->selected_rows[i].data(), kb->selected_rows[i].size()) != 0) {
-                write_err(err, err_cap, "selected LM head could not extract output weight row for " + std::string(labels[i]));
-                return 1;
-            }
-        }
-        // Letter rows (A..Z): with KEV_BINARY_LETTER=1 the letter scoring path reads
-        // single-token uppercase letter logits; extract those rows too so the full
-        // LM head GEMM can stay disabled for letter mode as well. Vocabs that lack a
-        // single-token letter are tolerated (token stays LLAMA_TOKEN_NULL): only
-        // letter-mode requests for that letter would fail later, binary usage is
-        // unaffected.
-        int n_letter_rows = 0;
-        for (int i = 0; i < 26; ++i) {
-            const char label[2] = { (char) ('A' + i), '\0' };
-            llama_token token = LLAMA_TOKEN_NULL;
-            const int32_t n = llama_tokenize(kb->vocab, label, 1, &token, 1,
-                                             /*add_special=*/false, /*parse_special=*/false);
-            if (n != 1 || token < 0 || token >= llama_vocab_n_tokens(kb->vocab)) continue;
-            std::vector<float> row((size_t) kb->n_embd);
-            if (llama_model_get_output_row(kb->model, token, row.data(), row.size()) != 0) continue;
-            kb->letter_tokens[i] = token;
-            kb->letter_rows[i] = std::move(row);
-            ++n_letter_rows;
-        }
-        std::fprintf(stderr, "[kev] selected LM head: %d/26 uppercase letter rows extracted\n", n_letter_rows);
-    }
+    kb->selected_lm_head = kev_backend_selected_logits::prepare(kb, p);
 
     const int n_ctx   = p->n_ctx > 0 ? p->n_ctx : 2048;
     kb->n_seq_max     = p->n_seq_max > 0 ? p->n_seq_max : 4;
@@ -285,20 +167,12 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     cparams.n_outputs_max_per_seq = (uint32_t) (p->n_outputs_max_per_seq > 0 ? p->n_outputs_max_per_seq : 128);
     cparams.embeddings        = p->embeddings != 0;
     kb->selected_output_all   = cparams.embeddings;
-    cparams.lm_head           = !kb->selected_lm_head && p->lm_head != 0;
     cparams.pooling_type      = LLAMA_POOLING_TYPE_NONE;
-    // 注意力类型: 决策模型(state 双向读取)需要 non-causal。d3-turbo 用 prefix_bidir 块掩码,
-    // 这里提供最接近的现成近似(全双向)。KEV_NONCAUSAL=1 时启用(默认 0 = 因果, 行为不变)。
-    {
-        const char * nc = std::getenv("KEV_NONCAUSAL");
-        cparams.attention_type = (nc && nc[0] == '1')
-            ? LLAMA_ATTENTION_TYPE_NON_CAUSAL : LLAMA_ATTENTION_TYPE_CAUSAL;
-    }
+    cparams.attention_type = LLAMA_ATTENTION_TYPE_CAUSAL;
     cparams.n_threads         = (int32_t) threads;
     cparams.n_threads_batch   = (int32_t) threads;
-    kb->ctx = llama_init_from_model(kb->model, cparams);
+    kev_backend_selected_logits::init_context(kb, p, cparams);
     if (!kb->ctx) { write_err(err, err_cap, "failed to init context"); return 1; }
-    if (kb->selected_lm_head) llama_set_embeddings_nextn(kb->ctx, true, true);
 
     // Optional LoRA adapter (only when not already folded into the weights).
     if (p->lora_path && p->lora_path[0] != '\0' && !p->lora_premerged) {
@@ -337,7 +211,7 @@ int op_decode_seq(kev_backend_t * b, const kev_backend_decode_seq * d, char * er
     batch.n_tokens = n;
 
     const int r = llama_decode(kb->ctx, batch);
-    selected_record_outputs(kb, batch, r);
+    kev_backend_selected_logits::record_outputs(kb, batch, r);
     llama_batch_free(batch);
     if (r != 0) { write_err(err, err_cap, "decode failed ret=" + std::to_string(r)); return 1; }
     return 0;
@@ -376,7 +250,7 @@ int op_decode_batch(kev_backend_t * b, const kev_backend_decode_branch * rows, i
     batch.n_tokens = n;
 
     const int r = llama_decode(kb->ctx, batch);
-    selected_record_outputs(kb, batch, r);
+    kev_backend_selected_logits::record_outputs(kb, batch, r);
     llama_batch_free(batch);
     if (r != 0) { write_err(err, err_cap, "batch decode failed ret=" + std::to_string(r)); return 1; }
     return 0;
@@ -443,7 +317,7 @@ int op_decode_multi_seq(kev_backend_t * b, const int32_t * tokens,
     batch.n_tokens = (int32_t) total;
 
     const int r = llama_decode(kb->ctx, batch);
-    selected_record_outputs(kb, batch, r);
+    kev_backend_selected_logits::record_outputs(kb, batch, r);
     if (r != 0) { write_err(err, err_cap, "multi-seq decode failed ret=" + std::to_string(r)); llama_batch_free(batch); return 1; }
 
     // Host reads each requested output via read_logits(out_idx, token, &lt), and
@@ -472,35 +346,7 @@ int op_read_logits(kev_backend_t * b, int32_t out_idx, int32_t token_id, float *
     KevVulkanBackend * kb = as_vulkan(b);
     if (!kb || !kb->ctx || !out || !kb->vocab) return 1;
     if (kb->selected_lm_head) {
-        const float * hidden = nullptr;
-        const float * row = nullptr;
-        int selected = -1;
-        if (token_id == kb->selected_tokens[0]) selected = 0;
-        else if (token_id == kb->selected_tokens[1]) selected = 1;
-        if (selected >= 0) {
-            if (!selected_output_valid(kb, out_idx)) return 1;
-            hidden = llama_get_embeddings_nextn_ith(kb->ctx, out_idx);
-            if (!hidden) return 1;
-            row = kb->selected_rows[selected].data();
-        } else {
-            // Letter scoring (KEV_BINARY_LETTER=1): cached A..Z rows, same dot product.
-            for (int i = 0; i < 26; ++i) {
-                if (kb->letter_tokens[i] != LLAMA_TOKEN_NULL && token_id == kb->letter_tokens[i]) {
-                    if (!selected_output_valid(kb, out_idx)) return 1;
-                    hidden = llama_get_embeddings_nextn_ith(kb->ctx, out_idx);
-                    if (!hidden) return 1;
-                    row = kb->letter_rows[i].data();
-                    break;
-                }
-            }
-        }
-        if (!hidden || !row) return 1;
-        float logit = 0.0f;
-        for (int32_t i = 0; i < kb->n_embd; ++i) {
-            logit += hidden[i] * row[(size_t) i];
-        }
-        *out = logit;
-        return 0;
+        return kev_backend_selected_logits::read(kb, out_idx, token_id, out);
     }
     float * lt = llama_get_logits_ith(kb->ctx, out_idx);
     if (!lt) return 1;   // position not marked for output / logits disabled

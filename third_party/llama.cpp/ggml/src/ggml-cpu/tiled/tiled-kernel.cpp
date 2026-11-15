@@ -4,7 +4,6 @@
 
 #include "ggml.h"
 
-#include <cstdlib>
 #include <cstring>
 
 #if defined(__AVX512VNNI__) || defined(__AVX2__) || defined(__AVX__)
@@ -725,25 +724,15 @@ void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & s
 void tiled_run_microtile_q8(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                             int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
 #if defined(__AVX2__)
-    // Q8_0 micro mode, selected once (env-gated for debugging/A-B; default: VNNI if the CPU has it).
-    static const int q8_micro = []() -> int {
-        int micro = -1;
-        if (const char * mev = getenv("KEV_Q8_MICRO")) { micro = atoi(mev); }
-        if (micro == 0) { return 0; }  // scalar
-        if (micro == 1) { return 1; }  // maddubs
-        if (micro == 2) { return 2; }  // vnni256
-        if (tiled_have_avxvnni()) { return 2; } // vnni256
-        return 1;                       // maddubs
-    }();
+    static const bool q8_vnni = tiled_have_avxvnni();
     GGML_UNUSED(num_k); GGML_UNUSED(slab);
     if (num_k != 1) {
         // not expected (Q8_0 driver forces the standard path), but keep correctness
         tiled_run_microtile_q8_scalar(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
         return;
     }
-    if (q8_micro == 0) { tiled_run_microtile_q8_scalar(src0, src1, i0, j0, num_k, slab, buf, buf_stride); }
-    else if (q8_micro == 1) { tiled_run_microtile_q8_maddubs(src0, src1, i0, j0, buf, buf_stride); }
-    else { tiled_run_microtile_q8_vnni256(src0, src1, i0, j0, buf, buf_stride); }
+    if (q8_vnni) { tiled_run_microtile_q8_vnni256(src0, src1, i0, j0, buf, buf_stride); }
+    else { tiled_run_microtile_q8_maddubs(src0, src1, i0, j0, buf, buf_stride); }
 #else
     GGML_UNUSED(num_k); GGML_UNUSED(slab);
     tiled_run_microtile_q8_scalar(src0, src1, i0, j0, num_k, slab, buf, buf_stride);

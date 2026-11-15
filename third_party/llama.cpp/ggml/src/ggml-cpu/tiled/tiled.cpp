@@ -5,10 +5,6 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 
-#include <atomic>
-#include <cstdio>
-#include <cstdlib>
-
 // kvalues table (impl section) for the iq4_xs unpack
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
@@ -573,21 +569,6 @@ static void tiled_unpack_src1_q8_K(const block_q8_K * const * rows, int n_rows, 
     }
 }
 
-// TEMP PROBE: count Q8_0 tiled unpack calls to confirm the path engages; printed once at exit if
-// KEV_Q8_PROBE is set. Remove before final deliverable.
-static std::atomic<long long> g_q8_unpack_calls{0};
-static std::atomic<long long> g_q8_micro_calls{0};
-static void q8_probe_dump(void) {
-    if (getenv("KEV_Q8_PROBE")) {
-        fprintf(stderr, "[Q8_PROBE] src0_q8 unpack calls=%lld microtile_q8 calls=%lld\n",
-                g_q8_unpack_calls.load(), g_q8_micro_calls.load());
-    }
-}
-struct q8_probe_reg {
-    q8_probe_reg() { std::atexit(q8_probe_dump); }
-};
-static q8_probe_reg g_q8_probe_reg;
-
 // Q8_0 weight (src0) unpack: block_q8_0 = { fp16 d; int8 qs[32] }. A single 256-K slab is
 // 8 blocks; each has its own fp16 d. The int8 quants are biased +128 to unsigned 0..255 so the
 // AVX-VNNI dpbusd path (unsigned weight x signed activation) consumes them directly; the exact
@@ -595,7 +576,6 @@ static q8_probe_reg g_q8_probe_reg;
 // (scalar / AVX2-maddubs paths). The per-subblock scale is widened to fp32 into tile->dq8
 // (subblock-major, dq8[s*SR+r]). num_k==1 only (Q8_0 driver forces the standard per-slab path).
 static void tiled_unpack_src0_q8_0(const block_q8_0 * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile) {
-    g_q8_unpack_calls.fetch_add(1, std::memory_order_relaxed);
     GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
     constexpr int SCAP = tiled_tile_src0::Q8_SUB; // 8
     constexpr int SR = TILED_TILE_ROWS;
@@ -668,51 +648,14 @@ static bool ggml_tiled_matmul_forced(void) {
     return forced;
 }
 
-// KEV_Q8_TILED: A/B switch for the Q8_0 tiled specialization only. Default ON so the new path
-// is active out of the box; set 0 (KEV_Q8_TILED=0) to fall back to the legacy vec_dot path for
-// Q8_0 GEMMs without touching any other quant type.
+// Enable Q8_0 tiled matmul only when its SIMD path is available.
 static bool ggml_tiled_q8_enabled(void) {
-    if (getenv("KEV_Q8_PROBE")) {
-        fprintf(stderr, "[Q8_PROBE] ISA: AVX512VNNI=%d AVX512F=%d AVX2=%d AVX=%d GGML_AVX512=%d\n",
-#if defined(__AVX512VNNI__)
-            1,
-#else
-            0,
-#endif
-#if defined(__AVX512F__)
-            1,
-#else
-            0,
-#endif
-#if defined(__AVX2__)
-            1,
-#else
-            0,
-#endif
-#if defined(__AVX__)
-            1,
-#else
-            0,
-#endif
-#ifdef GGML_AVX512
-            1
-#else
-            0
-#endif
-            );
-    }
 #if !defined(__AVX2__)
     // The Q8_0 microtile has an AVX2 sign-trick SIMD path and a scalar reference; without AVX2
     // there is no measurable win, so keep the legacy vec_dot path on those builds.
     return false;
 #else
-    static bool enabled = true;
-    static std::once_flag flag;
-    std::call_once(flag, []() {
-        const char * env = getenv("KEV_Q8_TILED");
-        enabled = env == NULL || atoi(env) != 0;
-    });
-    return enabled;
+    return true;
 #endif
 }
 
@@ -735,9 +678,6 @@ static bool ggml_tiled_supported(const struct ggml_tensor * src0,
 
     // repack-buffer weights hold a repacked layout, let that kernel handle
     if (src0->extra != NULL) {
-        if (src0->type == GGML_TYPE_Q8_0 && getenv("KEV_Q8_PROBE")) {
-            fprintf(stderr, "[Q8_PROBE] tiled_supported Q8_0: declined src0->extra=%p\n", (void *) src0->extra);
-        }
         return false;
     }
     // Supported quant types for src0
@@ -757,7 +697,7 @@ static bool ggml_tiled_supported(const struct ggml_tensor * src0,
         case GGML_TYPE_IQ1_M:
             break;
         case GGML_TYPE_Q8_0:
-            // batched Q8_0 specialization, env-gated for A/B
+            // batched Q8_0 specialization
             if (!ggml_tiled_q8_enabled()) {
                 return false;
             }
@@ -1385,15 +1325,8 @@ static bool ggml_tiled_min_batch(int64_t rows) {
 // (measured: at M=38 the state prefill is ~1.2x SLOWER with tiled than legacy). At large M
 // (M>=96, e.g. the M=151 branch) the register blocking + weight reuse win (~1.17x). So we
 // gate Q8_0 tiled to large batch only, keeping small-M (state/GEMV) on the legacy vec_dot.
-// Overridable via env KEV_Q8_TILED_MIN_BATCH (0 forces always-on for A/B).
 static int64_t ggml_tiled_q8_min_batch(void) {
-    static int64_t floor = 96;
-    static std::once_flag flag;
-    std::call_once(flag, []() {
-        const char * env = getenv("KEV_Q8_TILED_MIN_BATCH");
-        if (env != NULL) { floor = atoll(env); }
-    });
-    return floor;
+    return 96;
 }
 
 // tiled K-quant matmul; returns true if the op was computed here,
@@ -1401,13 +1334,6 @@ static int64_t ggml_tiled_q8_min_batch(void) {
 bool ggml_compute_forward_mul_mat_tiled(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
-    // TEMP PROBE
-    if (getenv("KEV_Q8_PROBE")) {
-        fprintf(stderr, "[Q8_PROBE] mul_mat_tiled entry src0=%d(%dx%dx%dx%d) src1=%d M(ne1)=%lld use_ref=%d\n",
-                (int) dst->src[0]->type, (int) dst->src[0]->ne[0], (int) dst->src[0]->ne[1],
-                (int) dst->src[0]->ne[2], (int) dst->src[0]->ne[3],
-                (int) dst->src[1]->type, (long long) dst->src[1]->ne[1], (int) params->use_ref);
-    }
     // --use-ref means bail out and go back to vec_dot reference impl
     if (params->use_ref) {
         return false;

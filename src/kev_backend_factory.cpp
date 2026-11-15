@@ -65,6 +65,7 @@ bool Backend::init(const BackendOptions & opt, std::string * err) {
     p.lm_head               = opt.lm_head;
     p.n_gpu_layers          = opt.n_gpu_layers;
     p.moe_offload           = opt.moe_offload;
+    p.allow_selected_logits = opt.allow_selected_logits ? 1 : 0;
 
     char ebuf[1024] = {0};
     if (ops_.init(handle_, &p, ebuf, sizeof(ebuf)) != 0) {
