@@ -1,15 +1,7 @@
-// kev_model.h — 组装层: llama 上下文 + 生成式 logits 判别主通道 + 稳定公共前缀缓存 (P2)
+// kev_model.h — model orchestration and complete-checkpoint prefix cache
 //
-// logits-first 重构后, 本模块收敛为「以 logits 判别通道为主线」:
-//   - 每问按决策配置的 prompt_template 拼装填空式 prompt, 把该问各候选 key 作为「续写答案
-//     token」逐个 decode/logits 读取, 对全体候选做相对 softmax -> 各 key 概率。模型无关
-//     (见 docs 与 kev_config.h)。
-//   - 不再保留原 kev 的 KEV 指针头 / KEV marker 布局 encode / KEV 半边点积打分 / 状态
-//     LRU(enable_logits=false 回退)等兼容路径。probs() 恒走 probs_logits。
-//   - P2 最长公共前缀(LCP)前缀缓存(prefix_lru_): 缓存 key = 同任务稳定公共前缀(模板 {state} 前
-//     的 instructions+options)的 token ids。匹配按 LCP 且受 M-RoPE 约束(须整体复用一个槽的完整
-//     前缀): 同一 instructions+options({state} 在模板末尾)的多请求共享稳定前段 KV, 只续算
-//     state+Answer; 同报文连发也命中。未命中时 prefill 新前缀到 LRU 槽并登记, 供后续跨请求复用。
+// probs() scores official-chat letter or binary prompts. Global cache entries
+// represent complete token checkpoints; no recurrent state is truncated.
 //
 // Pluggable-backend: KevModel 保留全部组装/编排(LRU、rows 规划、compute_mutex_、n_seq 布局),
 // 但 llama/ggml 算子耦合全部改经 kev::Backend*(来自 kev_backend_factory) 调用, 不再直接调
@@ -70,6 +62,9 @@ struct KevModelOptions {
     int n_gpu_layers = 0;   // 0 = 全 CPU; 负 = 全 GPU; 正 = N 层 GPU
     int moe_offload  = 0;   // 1 = MoE 专家张量强制留 host RAM, 其余按 n_gpu_layers
     bool allow_selected_logits = false; // Only no/yes and A-Z logits are needed.
+    uint64_t kv_budget_bytes = 0;
+    bool kv_budget_auto = false; // backend derives the budget from the full split-aware model size
+    bool enable_global_prefix_reuse = true; // Independent of question-local prefix reuse.
 };
 
 class KevModel {
@@ -121,8 +116,10 @@ public:
     // 已解析的决策配置(marker + 温度 + logits 通道), 供调用方/日志/model_card 读取。
     const KevDecisionConfig & decision_config() const { return decision_; }
 
-    // P2 前缀缓存(稳定公共前缀 LRU)。
+    // Legacy accessor is not safe during concurrent requests. Diagnostics
+    // should use prefix_cache_snapshot(), which never exposes prompt tokens.
     const PrefixLRU & prefix_cache() const { return prefix_lru_; }
+    PrefixCacheSnapshot prefix_cache_snapshot() const;
 
     // Pluggable backend metadata (reported in /v1/models + startup log)
     const char * backend_name()   const { return backend_ ? backend_->name()   : "(none)"; }
@@ -194,9 +191,9 @@ private:
     bool decode_one_to_logits(const std::vector<int32_t> & tokens, int32_t start_pos,
                               int32_t seq, int32_t copy_src,
                               const std::vector<int32_t> & out_pos,
-                              const std::vector<std::vector<int32_t>> & out_cands,
-                              std::vector<std::vector<float>> & logits,
-                              std::string * err);
+                               const std::vector<std::vector<int32_t>> & out_cands,
+                               std::vector<std::vector<float>> & logits,
+                               std::string * err, bool force_serial = false);
 
     // acquire/release a per-request scratch sequence slot (concurrent pool).
     int  acquire_scratch_slot();
@@ -223,11 +220,12 @@ private:
     int concurrent_seq_base_ = 0;  // B2: 并发 scratch 槽起始 seq(在前缀槽之后)
     int max_concurrency_   = 0;    // B2: 并发槽数
     bool batching_enabled_ = false; // B2: 实际启用了 batch 调度器
+    bool global_prefix_reuse_enabled_ = true;
     std::unique_ptr<BatchScheduler> scheduler_;  // B2
     std::vector<bool> slot_used_;   // B2: 并发槽占用表
     std::mutex slot_mutex_;         // B2: 槽位分配
     std::mutex tokenizer_mutex_;    // B2: llama_vocab 分词串行(替代原来整函数持 compute_mutex_)
-    std::mutex prefix_mutex_;       // B2: LRU prepare/register + 前缀 prefill 串行
+    mutable std::mutex prefix_mutex_; // LRU and diagnostic snapshots
     int n_threads_   = 0;
     bool ok_         = false;
     // P0b: 串行化所有访问共享 llama ctx/scratch/前缀槽 的计算段。

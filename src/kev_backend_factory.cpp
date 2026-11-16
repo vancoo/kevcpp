@@ -49,6 +49,9 @@ void set_err(std::string * err, const std::string & msg) { if (err) *err = msg; 
 
 bool Backend::init(const BackendOptions & opt, std::string * err) {
     if (!handle_ || !ops_.init) { set_err(err, "backend not loaded"); return false; }
+    if ((opt.kv_budget_bytes || opt.kv_budget_auto) && !(meta_.capabilities & KEV_BACKEND_CAP_KV_BUDGET)) {
+        set_err(err, "backend does not support context memory budgeting"); return false;
+    }
     kev_backend_params p{};
     p.struct_size           = sizeof(kev_backend_params);
     p.model_path            = opt.model_path.c_str();
@@ -66,6 +69,8 @@ bool Backend::init(const BackendOptions & opt, std::string * err) {
     p.n_gpu_layers          = opt.n_gpu_layers;
     p.moe_offload           = opt.moe_offload;
     p.allow_selected_logits = opt.allow_selected_logits ? 1 : 0;
+    p.kv_budget_bytes       = opt.kv_budget_bytes;
+    p.kv_budget_auto        = opt.kv_budget_auto ? 1 : 0;
 
     char ebuf[1024] = {0};
     if (ops_.init(handle_, &p, ebuf, sizeof(ebuf)) != 0) {

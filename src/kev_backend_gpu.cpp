@@ -265,8 +265,7 @@ int op_seq_clear(kev_backend_t * b, int32_t seq) {
     KevGpuBackend * kb = as_gpu(b);
     if (!kb || !kb->ctx) return 1;
     llama_memory_t mem = llama_get_memory(kb->ctx);
-    llama_memory_seq_rm(mem, seq, 0, -1);
-    return 0;
+    return llama_memory_seq_rm(mem, seq, 0, -1) ? 0 : 1;
 }
 
 int op_seq_copy(kev_backend_t * b, int32_t src, int32_t dst) {

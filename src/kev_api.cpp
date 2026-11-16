@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -221,13 +222,23 @@ json systemone_json(KevModel & model, const nlohmann::ordered_json & body, doubl
             return value.is_string() ? value.get<std::string>() : json(value).dump();
         };
         const std::string state = content(body["state"]);
+        ps.rec.binary_context = "Context:\n" + state;
+        // KEV_PROMPT_LEGACY=1: 旧顺序 (Context -> Choice -> Question) 对照开关。
+        static const bool legacy_prompt = [] {
+            const char * e = std::getenv("KEV_PROMPT_LEGACY");
+            return e && *e && std::strcmp(e, "0") != 0;
+        }();
         for (size_t i = 0; i < ps.meta.size(); ++i) {
             auto & q = ps.rec.questions[i];
             auto & m = ps.meta[i];
             const auto & source = body["questions"][m.id];
             const std::string objective = source.contains("instructions") && !source["instructions"].is_null()
                 ? content(source["instructions"]) : "Evaluate the candidate.";
-            const std::string base = "Context:\n" + state + "\n\nQuestion:\n" + objective;
+            // Head-first ordering (Question -> Choice -> Context/state) so the
+            // varying state sits at the END of the prompt: the stable head
+            // (question + choices) becomes the reusable global-prefix checkpoint
+            // across requests that differ only in state.
+            const std::string head = "Question:\n" + objective;
             q.binary_messages.clear();
             if (m.type == "choice") {
                 std::vector<std::string> candidates;
@@ -248,14 +259,29 @@ json systemone_json(KevModel & model, const nlohmann::ordered_json & body, doubl
                 }
                 if (n <= MAX_LETTER_OPTIONS) {
                     q.letter_choice = true;
-                    q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
-                                                "\nQuestion:\n" + objective +
-                                                "\nAnswer with the letter of the best choice.");
-                } else {
-                    for (size_t j = 0; j < n; ++j)
+                    if (legacy_prompt) {
                         q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
                                                     "\nQuestion:\n" + objective +
+                                                    "\nAnswer with the letter of the best choice.");
+                    } else {
+                    const std::string h = head + "\n\nChoice:\n" + choices_block;
+                    q.binary_probe_head = h;
+                    q.binary_messages.push_back(h + "\n\nContext:\n" + state +
+                                                "\nAnswer with the letter of the best choice.");
+                    }
+                } else {
+                    if (legacy_prompt) {
+                        for (size_t j = 0; j < n; ++j)
+                            q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
+                                                        "\nQuestion:\n" + objective +
+                                                        "\nIs this candidate \"" + labels[j] + ": " + candidates[j] + "\" best?");
+                    } else {
+                    const std::string h = head + "\n\nChoice:\n" + choices_block;
+                    q.binary_probe_head = h;
+                    for (size_t j = 0; j < n; ++j)
+                        q.binary_messages.push_back(h + "\n\nContext:\n" + state +
                                                     "\nIs this candidate \"" + labels[j] + ": " + candidates[j] + "\" best?");
+                    }
                 }
             } else if (m.type == "score") {
                 std::vector<std::string> levels;
@@ -264,11 +290,22 @@ json systemone_json(KevModel & model, const nlohmann::ordered_json & body, doubl
                 for (size_t j = 0; j < levels.size(); ++j)
                     choices_block += (j ? "\n" : "") + std::string(1, (char) ('A' + j)) + ": " + levels[j];
                 q.letter_choice = true;
-                q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
-                                            "\nQuestion:\n" + objective +
+                if (legacy_prompt) {
+                    q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
+                                                "\nQuestion:\n" + objective +
+                                                "\nAnswer with the letter of the best choice.");
+                } else {
+                const std::string h = head + "\n\nChoice:\n" + choices_block;
+                q.binary_probe_head = h;
+                q.binary_messages.push_back(h + "\n\nContext:\n" + state +
                                             "\nAnswer with the letter of the best choice.");
+                }
             } else {
                 q.binary_noul = true;
+                const std::string base = legacy_prompt
+                    ? "Context:\n" + state + "\n\nQuestion:\n" + objective
+                    : head + "\n\nContext:\n" + state;
+                if (!legacy_prompt) q.binary_probe_head = head;
                 const ordered_json criteria = source.contains("criteria") && source["criteria"].is_object()
                     ? source["criteria"] : ordered_json::object();
                 if (criteria.empty()) {

@@ -24,6 +24,7 @@ int prefix_len_if_prefix(const std::vector<int32_t> & a, const std::vector<int32
 
 PrefixMatch PrefixLRU::lookup(const std::vector<int32_t> & ids, int min_lcp) {
     PrefixMatch m;
+    ++lookups_;
     if (min_lcp < 1) min_lcp = 1;
     Entry * best = nullptr;
     int best_len = 0;
@@ -32,12 +33,13 @@ PrefixMatch PrefixLRU::lookup(const std::vector<int32_t> & ids, int min_lcp) {
         // 不能复用更长缓存序列的中间段)。故仅当「缓存的整段前缀是请求 ids 的前缀」才命中,
         // 复用长度 = 该缓存槽的完整存储长度。
         const int plen = prefix_len_if_prefix(e.ids, ids);
-        if (plen >= min_lcp && plen > best_len) {
+        if (plen >= min_lcp && plen > best_len && (size_t) plen < ids.size()) {
             best = &e;
             best_len = plen;
         }
     }
     if (best) {
+        ++hits_;
         best->last_use = ++clock_;
         m.hit = true;
         m.seq = best->seq;
@@ -46,13 +48,21 @@ PrefixMatch PrefixLRU::lookup(const std::vector<int32_t> & ids, int min_lcp) {
     }
     // 未命中: 选一个槽(LRU 淘汰)供调用方 seq_clear + prefill + register。
     m.hit = false;
+    ++misses_;
     if ((int) entries_.size() < capacity_) {
-        m.evict_seq = base_seq_ + (int) entries_.size();   // 全新未用槽
+        for (int seq = base_seq_; seq < base_seq_ + capacity_; ++seq) {
+            if (std::none_of(entries_.begin(), entries_.end(),
+                             [seq](const Entry & e) { return e.seq == seq; })) {
+                m.evict_seq = seq;
+                break;
+            }
+        }
         return m;
     }
     auto it = std::min_element(entries_.begin(), entries_.end(),
                                [](const Entry & a, const Entry & b) { return a.last_use < b.last_use; });
     m.evict_seq = it->seq;
+    ++evictions_;
     entries_.erase(it);
     return m;
 }
@@ -84,6 +94,10 @@ std::vector<std::pair<int, std::vector<int32_t>>> PrefixLRU::contents() const {
     std::vector<std::pair<int, std::vector<int32_t>>> v;
     for (const auto & e : entries_) v.emplace_back(e.seq, e.ids);
     return v;
+}
+
+PrefixCacheSnapshot PrefixLRU::snapshot() const {
+    return {capacity_, (int) entries_.size(), lookups_, hits_, misses_, evictions_};
 }
 
 } // namespace kev

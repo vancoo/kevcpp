@@ -15,6 +15,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
+#include <charconv>
+#include <filesystem>
+#include <system_error>
 #include <string>
 
 #if defined(_WIN32)
@@ -65,8 +68,10 @@ static json model_card(const kev::KevModel & m, const std::string & base) {
     card["backend_version"] = m.backend_version();
     card["dtype"] = "fp32";
     card["temperature"] = 1.0;
-    card["prefix_cache"] = {{"size", m.prefix_cache().capacity()},
-                            {"cached_prefixes", (int) m.prefix_cache().contents().size()}};
+    const auto cache = m.prefix_cache_snapshot();
+    card["prefix_cache"] = {{"size", cache.capacity}, {"cached_prefixes", cache.cached_prefixes},
+                            {"lookups", cache.lookups}, {"hits", cache.hits},
+                            {"misses", cache.misses}, {"evictions", cache.evictions}};
     return card;
 }
 
@@ -75,7 +80,10 @@ int main(int argc, char ** argv) {
     std::string backend = "cpu";  // pluggable backend (default "cpu")
     int port = 8008, threads = 0, ctx = -1, max_concurrency = 8, prefix_capacity = 4;
     int n_batch = 0, n_ubatch = 0;   // 0 = use backend defaults (512/256)
+    uint64_t kv_budget_bytes = 0;
+    bool kv_budget_set = false;
     bool quiet = false;
+    bool prefix_reuse = true;
     // MoE 专家 offload / GPU 层数控制。--gpu-layers N: offload 到 GPU 的层数(负=全上设备,
     // 0=全 CPU); --moe-mode vram|ram: vram=专家全量进显存(跟随 --gpu-layers), ram=专家强制
     // 留系统内存、按需转显存(降低显存占用, 默认节省显存)。仅对 MoE 模型 + 非 cpu 后端有意义。
@@ -92,6 +100,16 @@ int main(int argc, char ** argv) {
         else if (a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--max-concurrency") max_concurrency = std::atoi(next().c_str());
         else if (a == "--prefix-capacity") prefix_capacity = std::atoi(next().c_str());
+        else if (a == "--no-prefix-reuse") prefix_reuse = false;
+        else if (a == "--kv-budget-bytes") {
+            const std::string value = next();
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), kv_budget_bytes);
+            if (value.empty() || parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || !kv_budget_bytes) {
+                std::fprintf(stderr, "--kv-budget-bytes requires a positive integer\n");
+                return 2;
+            }
+            kv_budget_set = true;
+        }
         else if (a == "--n-batch") n_batch = std::atoi(next().c_str());
         else if (a == "--n-ubatch") n_ubatch = std::atoi(next().c_str());
         else if (a == "--backend") backend = next();
@@ -103,9 +121,13 @@ int main(int argc, char ** argv) {
               "usage: main_server --model gguf [options]\n"
               "  --host ip  --port p listen address/port (default 127.0.0.1:8008)\n"
               "  --threads N / -t N  compute threads (0 or unset = auto detect cores, cap 32)\n"
-               "  --ctx N             context size (default 8192; 2048 typical for short states)\n"
+               "  --ctx N             requested total context (default 8192); llama alignment may change it\n"
                "  --max-concurrency N concurrent sequence slots (default 8; lower values increase per-sequence context)\n"
-               "  --prefix-capacity N prefix cache slots (default 4)\n"
+                "  --prefix-capacity N prefix cache slots (default 4)\n"
+                "  --no-prefix-reuse   disable global prefix reuse (for A/B testing)\n"
+               "  --kv-budget-bytes N context buffer budget in bytes (default: model file size / 4,\n"
+               "                       derived by the backend from the complete split-aware GGUF set);\n"
+               "                       selects up to the llama-aligned --ctx capacity\n"
               "  --n-batch N         llama n_batch (single llama_decode logical max, default 512)\n"
               "  --n-ubatch N        llama n_ubatch (actual prefill block, default 256; must be <= n_batch)\n"
               "  --backend <name>    inference backend: 'cpu' (default). 'vulkan'(需对应 dll 构建). 'cuda'(需 NVIDIA 主机上构建的 kev-backend-cuda.dll).\n"
@@ -147,6 +169,17 @@ int main(int argc, char ** argv) {
     // Match the established scoring path without exposing runtime switches.
     opt.allow_selected_logits = true;
     opt.enable_batching = false;
+    if (kv_budget_set) {
+        std::fprintf(stderr, "kevcpp context memory budget: %llu bytes (specified)\n",
+                     static_cast<unsigned long long>(kv_budget_bytes));
+        opt.kv_budget_bytes = kv_budget_bytes;
+    } else {
+        // Backend derives the default from the loaded model's complete
+        // (split-aware) GGUF file set; the host stays llama-free and must not
+        // guess from a single file's size.
+        opt.kv_budget_auto = true;
+    }
+    opt.enable_global_prefix_reuse = prefix_reuse;
     // MoE 专家 offload / GPU 层数:
     //  - 后端为 CPU 时 n_gpu_layers 恒 0(全 CPU, legacy 行为; MoE offload 无意义)。
     //  - 后端为 GPU/Vulkan 时, 未显式给 --gpu-layers 则默认全层上设备(n_gpu_layers=-1);
@@ -230,8 +263,10 @@ int main(int argc, char ** argv) {
             c["backend_version"] = model.backend_version();
             c["dtype"] = "fp32";
             c["temperature"] = 1.0;
-            c["prefix_cache"] = {{"size", model.prefix_cache().capacity()},
-                                 {"cached_prefixes", (int) model.prefix_cache().contents().size()}};
+             const auto cache = model.prefix_cache_snapshot();
+             c["prefix_cache"] = {{"size", cache.capacity}, {"cached_prefixes", cache.cached_prefixes},
+                                  {"lookups", cache.lookups}, {"hits", cache.hits},
+                                  {"misses", cache.misses}, {"evictions", cache.evictions}};
             return c;
         };
         json out = {{"models", json::array({card("kev-latest"), card("jev-latest")})}};

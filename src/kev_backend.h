@@ -46,6 +46,7 @@ enum kev_backend_capability {
     KEV_BACKEND_CAP_SEQ_MEMORY   = 1u << 1,  // seq_clear / seq_copy implemented
     KEV_BACKEND_CAP_HIDDEN_READ  = 1u << 2,  // read_hidden implemented
     KEV_BACKEND_CAP_LOGITS_READ  = 1u << 3,  // read_logits implemented
+    KEV_BACKEND_CAP_KV_BUDGET    = 1u << 4,  // kv_budget_bytes enforced at initialization
 };
 
 // Version of the kev_backend_ops layout.
@@ -92,6 +93,15 @@ typedef struct kev_backend_params {
     // The caller only reads no/yes and A-Z logits; compatible backends may
     // use a restricted output head. Otherwise retain the full vocabulary head.
     int         allow_selected_logits = 0;
+    // 0 preserves legacy behavior. Otherwise bounds the sum of context memory
+    // buffers (KV and recurrent) measured after initialization across devices.
+    // Excludes model, output and compute buffers; later allocations and transient
+    // peaks are not bounded. This is not a hard allocation limit.
+    uint64_t    kv_budget_bytes = 0;
+    // 1 = derive kv_budget_bytes automatically from the loaded model's complete
+    // GGUF file set (split-aware; requires KEV_BACKEND_CAP_KV_BUDGET). The
+    // backend computes it after model load; kv_budget_bytes is then ignored.
+    int         kv_budget_auto = 0;
 } kev_backend_params;
 
 // Opaque handle for a live backend instance (one model+context).

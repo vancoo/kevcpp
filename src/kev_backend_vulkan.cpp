@@ -25,6 +25,8 @@
 #include "kev_backend.h"
 
 #include "kev_backend_moe.h"
+#include "kev_backend_kv_budget.h"
+#include "kev_backend_model_size.h"
 #include "kev_backend_selected_logits.h"
 #include "kev_chat_data.h"
 
@@ -115,7 +117,9 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     KevVulkanBackend * kb = as_vulkan(b);
     if (!kb) { write_err(err, err_cap, "null backend"); return 1; }
     if (kb->ctx || kb->model) { write_err(err, err_cap, "backend already initialized"); return 1; }
-    if (!p || !p->model_path) { write_err(err, err_cap, "model_path required"); return 1; }
+    if (!p) { write_err(err, err_cap, "backend params required"); return 1; }
+    if (p->struct_size < offsetof(kev_backend_params, lm_head) + sizeof(p->lm_head)) { write_err(err, err_cap, "backend params struct too small"); return 1; }
+    if (!p->model_path) { write_err(err, err_cap, "model_path required"); return 1; }
 
     llama_backend_init();
 
@@ -126,8 +130,9 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     // Under a GGML_VULKAN build, n_gpu_layers < 0 steers the whole model onto the
     // Vulkan device (ggml-vulkan selected by ggml_backend_load_all / GPU mask).
     llama_model_params mparams = llama_model_default_params();
-    int ng = p->n_gpu_layers;
-    if (ng == 0 && p->moe_offload) ng = -1;   // 显式要求省显存但未给层数时, 默认除专家外全上设备
+    int ng = p->struct_size >= offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) ? p->n_gpu_layers : 0;
+    const int moe_offload = p->struct_size >= offsetof(kev_backend_params, moe_offload) + sizeof(p->moe_offload) ? p->moe_offload : 0;
+    if (ng == 0 && moe_offload) ng = -1;   // 显式要求省显存但未给层数时, 默认除专家外全上设备
     mparams.n_gpu_layers = ng;
     // MoE 专家 offload(实验性): 用 tensor_buft_overrides 把专家张量留 host RAM 以省显存。
     //
@@ -138,12 +143,12 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     // 专家继续留在设备(与 --moe-mode vram 一致)并给出明确告警。CPU 后端(n_gpu_layers=0)本就
     // 全权重在内存, --moe-mode ram 无需 override 即达成"加载到内存"; 离散 GPU(CUDA/Metal)上该
     // override 是 llama.cpp 官方 --n-cpu-moe 同机制, 可在验证后再放开。
-    if (p->moe_offload && ng != 0 && kev_backend_moe::model_has_expert_tensors(p->model_path)) {
+    if (moe_offload && ng != 0 && kev_backend_moe::model_has_expert_tensors(p->model_path)) {
         std::fprintf(stderr,
             "[kev] WARN: --moe-mode ram is not applied on the Vulkan backend because "
             "tensor_buft_overrides can crash on UMA devices. Experts stay on-device.\n");
     } else {
-        kb->moe_overrides_ = kev_backend_moe::build_moe_overrides(p->moe_offload, ng, p->model_path);
+        kb->moe_overrides_ = kev_backend_moe::build_moe_overrides(moe_offload, ng, p->model_path);
         if (!kb->moe_overrides_.empty()) {
             mparams.tensor_buft_overrides = kb->moe_overrides_.data();
         }
@@ -171,8 +176,15 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     cparams.attention_type = LLAMA_ATTENTION_TYPE_CAUSAL;
     cparams.n_threads         = (int32_t) threads;
     cparams.n_threads_batch   = (int32_t) threads;
-    kev_backend_selected_logits::init_context(kb, p, cparams);
-    if (!kb->ctx) { write_err(err, err_cap, "failed to init context"); return 1; }
+    std::string context_error;
+    uint64_t budget_limit = 0;
+    if (!kev_backend_model_size::resolve_budget(kb->model, p->model_path, p, budget_limit, context_error)) {
+        write_err(err, err_cap, context_error); return 1;
+    }
+    if (!kev_backend_kv_budget::init(kb->ctx, cparams, budget_limit,
+            [&](llama_context_params & cp) { kev_backend_selected_logits::init_context(kb, p, cp); }, context_error)) {
+        write_err(err, err_cap, context_error); return 1;
+    }
 
     // Optional LoRA adapter (only when not already folded into the weights).
     if (p->lora_path && p->lora_path[0] != '\0' && !p->lora_premerged) {
@@ -473,7 +485,7 @@ KEV_BACKEND_API kev_backend_meta KEVVK_GET_META(void) {
     m.device       = "vulkan";
     m.version      = "kev-backend-vulkan-0.1-static-ggml-vulkan";
     m.capabilities = KEV_BACKEND_CAP_BATCH_DECODE | KEV_BACKEND_CAP_SEQ_MEMORY | KEV_BACKEND_CAP_HIDDEN_READ
-                     | KEV_BACKEND_CAP_LOGITS_READ;
+                     | KEV_BACKEND_CAP_LOGITS_READ | KEV_BACKEND_CAP_KV_BUDGET;
     m.struct_size  = sizeof(kev_backend_meta);
     return m;
 }

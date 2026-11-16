@@ -41,6 +41,8 @@ struct BackendOptions {
     int         n_gpu_layers = 0;   // 0 = 全 CPU; 负 = 全 GPU; 正 = N 层 GPU
     int         moe_offload  = 0;   // 1 = MoE 专家张量强制留 host RAM, 其余按 n_gpu_layers
     bool        allow_selected_logits = false;
+    uint64_t    kv_budget_bytes = 0; // context memory buffers only; not a peak-memory limit
+    bool        kv_budget_auto = false; // backend derives budget from the full split-aware model size
 };
 
 // A single branch for batch decode (backend-ABI flavor; llama_seq_id is int).

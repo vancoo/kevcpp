@@ -24,6 +24,8 @@
 #include "kev_backend.h"
 
 #include "kev_backend_moe.h"
+#include "kev_backend_kv_budget.h"
+#include "kev_backend_model_size.h"
 #include "kev_chat_data.h"
 
 #include "llama.h"
@@ -90,7 +92,9 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     KevCpuBackend * kb = as_cpu(b);
     if (!kb) { write_err(err, err_cap, "null backend"); return 1; }
     if (kb->ctx || kb->model) { write_err(err, err_cap, "backend already initialized"); return 1; }
-    if (!p || !p->model_path) { write_err(err, err_cap, "model_path required"); return 1; }
+    if (!p) { write_err(err, err_cap, "backend params required"); return 1; }
+    if (p->struct_size < offsetof(kev_backend_params, lm_head) + sizeof(p->lm_head)) { write_err(err, err_cap, "backend params struct too small"); return 1; }
+    if (!p->model_path) { write_err(err, err_cap, "model_path required"); return 1; }
 
     llama_backend_init();
 
@@ -100,10 +104,12 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     llama_log_set(kev_cpu_log_filter, nullptr);
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = p->n_gpu_layers;   // 默认 0 = 全 CPU(legacy); 负数 = 全 GPU
+    const int n_gpu_layers = p->struct_size >= offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) ? p->n_gpu_layers : 0;
+    const int moe_offload = p->struct_size >= offsetof(kev_backend_params, moe_offload) + sizeof(p->moe_offload) ? p->moe_offload : 0;
+    mparams.n_gpu_layers = n_gpu_layers;   // 默认 0 = 全 CPU(legacy); 负数 = 全 GPU
     // MoE 专家 offload: moe_offload 且走 GPU 时, 把专家张量强制留 host RAM(省显存),
     // 其余按 n_gpu_layers 进设备。纯 CPU(n_gpu_layers=0)时为空, 行为与 legacy 完全一致。
-    kb->moe_overrides_ = kev_backend_moe::build_moe_overrides(p->moe_offload, p->n_gpu_layers, p->model_path);
+    kb->moe_overrides_ = kev_backend_moe::build_moe_overrides(moe_offload, n_gpu_layers, p->model_path);
     if (!kb->moe_overrides_.empty()) {
         mparams.tensor_buft_overrides = kb->moe_overrides_.data();
     }
@@ -127,8 +133,15 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     cparams.pooling_type      = LLAMA_POOLING_TYPE_NONE;
     cparams.n_threads         = (int32_t) threads;
     cparams.n_threads_batch   = (int32_t) threads;
-    kb->ctx = llama_init_from_model(kb->model, cparams);
-    if (!kb->ctx) { write_err(err, err_cap, "failed to init context"); return 1; }
+    std::string context_error;
+    uint64_t budget_limit = 0;
+    if (!kev_backend_model_size::resolve_budget(kb->model, p->model_path, p, budget_limit, context_error)) {
+        write_err(err, err_cap, context_error); return 1;
+    }
+    if (!kev_backend_kv_budget::init(kb->ctx, cparams, budget_limit,
+            [&](llama_context_params & cp) { kb->ctx = llama_init_from_model(kb->model, cp); }, context_error)) {
+        write_err(err, err_cap, context_error); return 1;
+    }
 
     // Optional LoRA adapter (only when not already folded into the weights).
     if (p->lora_path && p->lora_path[0] != '\0' && !p->lora_premerged) {
@@ -320,8 +333,7 @@ int op_seq_clear(kev_backend_t * b, int32_t seq) {
     KevCpuBackend * kb = as_cpu(b);
     if (!kb || !kb->ctx) return 1;
     llama_memory_t mem = llama_get_memory(kb->ctx);
-    llama_memory_seq_rm(mem, seq, 0, -1);
-    return 0;
+    return llama_memory_seq_rm(mem, seq, 0, -1) ? 0 : 1;
 }
 
 int op_seq_copy(kev_backend_t * b, int32_t src, int32_t dst) {
@@ -446,7 +458,7 @@ KEV_BACKEND_API kev_backend_meta kev_backend_get_meta(void) {
     m.device       = "cpu";
     m.version      = "kev-backend-cpu-0.1-static-single-llama";
     m.capabilities = KEV_BACKEND_CAP_BATCH_DECODE | KEV_BACKEND_CAP_SEQ_MEMORY | KEV_BACKEND_CAP_HIDDEN_READ
-                     | KEV_BACKEND_CAP_LOGITS_READ;
+                     | KEV_BACKEND_CAP_LOGITS_READ | KEV_BACKEND_CAP_KV_BUDGET;
     m.struct_size  = sizeof(kev_backend_meta);
     return m;
 }

@@ -47,6 +47,32 @@ if (KEV_BUILD_BACKEND_CUDA)
     set(GGML_CUDA ON CACHE BOOL "ggml: use CUDA backend" FORCE)
 endif()
 
+enable_testing()
+add_executable(test_kv_budget tests/test_kv_budget.cpp)
+target_include_directories(test_kv_budget PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/ggml/include)
+target_compile_features(test_kv_budget PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options(test_kv_budget PRIVATE /utf-8)
+endif()
+add_test(NAME kv_budget COMMAND test_kv_budget)
+
+add_executable(test_kv_budget_integration tests/test_kv_budget_integration.cpp)
+target_link_libraries(test_kv_budget_integration PRIVATE llama)
+target_compile_features(test_kv_budget_integration PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options(test_kv_budget_integration PRIVATE /utf-8)
+endif()
+
+add_executable(test_model_file_size tests/test_model_file_size.cpp)
+target_link_libraries(test_model_file_size PRIVATE llama)
+target_compile_features(test_model_file_size PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options(test_model_file_size PRIVATE /utf-8)
+endif()
+add_test(NAME model_file_size COMMAND test_model_file_size)
+
 #
 # llama.cpp is vendored as a full copy under third_party/llama.cpp.
 # Using add_subdirectory() makes LLAMA_STANDALONE=OFF inside, so the copy's
@@ -239,6 +265,34 @@ target_compile_definitions(kev_selected_head_probe PRIVATE KEV_BACKEND_USE_DLL)
 target_compile_features(kev_selected_head_probe PRIVATE cxx_std_17)
 if (MSVC)
     target_compile_options(kev_selected_head_probe PRIVATE /utf-8)
+endif()
+
+# Offline four-path prefix diagnostic; loads the requested plugin at runtime.
+add_executable(kev_prefix_diagnostic
+    src/kev_prefix_diagnostic.cpp
+    src/kev_backend_factory.cpp
+    src/kev_chat_template.cpp
+    src/kev_encode.cpp
+)
+target_link_libraries(kev_prefix_diagnostic PRIVATE kev-jinja ${CMAKE_DL_LIBS})
+target_include_directories(kev_prefix_diagnostic PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama-jinja
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor)
+target_compile_definitions(kev_prefix_diagnostic PRIVATE KEV_BACKEND_USE_DLL)
+target_compile_features(kev_prefix_diagnostic PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options(kev_prefix_diagnostic PRIVATE /utf-8)
+endif()
+
+# CPU-only graph tensor diagnostic, separate from all production targets.
+add_executable(kev_tensor_diagnostic src/kev_tensor_diagnostic.cpp src/kev_chat_template.cpp)
+target_link_libraries(kev_tensor_diagnostic PRIVATE llama kev-jinja)
+target_include_directories(kev_tensor_diagnostic PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama-jinja
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor)
+target_compile_features(kev_tensor_diagnostic PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options(kev_tensor_diagnostic PRIVATE /utf-8)
 endif()
 
 # Offline backend prefix-reuse comparison; loads the Vulkan plugin at runtime.
