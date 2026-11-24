@@ -130,7 +130,8 @@ int main(int argc, char ** argv) {
                "                       selects up to the llama-aligned --ctx capacity\n"
               "  --n-batch N         llama n_batch (single llama_decode logical max, default 512)\n"
               "  --n-ubatch N        llama n_ubatch (actual prefill block, default 256; must be <= n_batch)\n"
-              "  --backend <name>    inference backend: 'cpu' (default). 'vulkan'(需对应 dll 构建). 'cuda'(需 NVIDIA 主机上构建的 kev-backend-cuda.dll).\n"
+              "  --backend <name>    inference backend: cpu (default), ik, vulkan, cuda, or gpu.\n"
+              "                       ik requires kev-backend-ik.dll / libkev-backend-ik.so.\n"
               "  --gpu-layers N      layers offloaded to GPU (neg=all, 0=none; default: neg for gpu backends).\n"
               "  --moe-mode <mode>   MoE expert placement: 'ram' (default, experts stay in host RAM to save\n"
               "                       VRAM, loaded on demand) or 'vram' (experts fully in VRAM). MoE only.\n"
@@ -148,7 +149,7 @@ int main(int argc, char ** argv) {
     // binary is now llama-free, but the env var is harmless and kept as a belt-and-
     // suspenders guard for any backend dll that registers ggml backends eagerly.
     // It must be set BEFORE the backend dll is loaded / first llama/ggml call.
-    if (backend == "cpu") {
+    if (backend == "cpu" || backend == "ik") {
 #if defined(_WIN32)
         SetEnvironmentVariableA("GGML_BACKEND_DISABLE_GPU", "1");
 #else
@@ -186,7 +187,7 @@ int main(int argc, char ** argv) {
     //    显式给了则用给定值。
     //  - --moe-mode ram  => moe_offload=1, 专家经 tensor_buft_overrides 强制留 host RAM;
     //    --moe-mode vram => moe_offload=0, 专家跟随 n_gpu_layers 全量进显存。
-    if (backend == "cpu") {
+    if (backend == "cpu" || backend == "ik") {
         opt.n_gpu_layers = 0;
     } else {
         opt.n_gpu_layers = gpu_layers_set ? gpu_layers : -1;

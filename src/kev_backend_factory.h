@@ -7,10 +7,10 @@
 // layout) inside KevModel.
 //
 // Factory name -> plugin mapping:
-//   "cpu"            -> kev-backend-cpu    (built)
-//   "gpu"/"cuda"/"vulkan" -> kev-backend-gpu (extension point; NOT built yet —
-//                          returns the clear "not built / use --backend cpu" error)
-//   anything else     -> clear "unknown backend" error
+//   "cpu"              -> kev-backend-cpu or in-process CPU
+//   "ik"               -> kev-backend-ik (plugin host only)
+//   "gpu"/"cuda"/"vulkan" -> their respective backend plugins
+//   anything else       -> clear "unknown backend" error
 #pragma once
 
 #include "kev_backend.h"

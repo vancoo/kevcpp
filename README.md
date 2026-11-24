@@ -209,9 +209,10 @@ cmake --build build --config Release
 | `--ctx N` | 上下文大小（默认 **8192**；短 state 可用 2048） |
 | `--lru N` | 状态缓存 slot 数（默认 2） |
 | `--prewarm <file>` | 启动预热一个 state（读原文、prefill 进 LRU，可选） |
-| `--backend <name>` | 推理后端：`cpu`（默认）；`vulkan`（需 `kev-backend-vulkan.dll`，见 [§7](#7-vulkan-快速使用vulkan-quick-start)）；`gpu`/`cuda` 为 HIP/ROCm 扩展点（需专用构建） |
+| `--backend <name>` | 推理后端：`cpu`（默认）；`ik`（独立 CPU 插件）；`vulkan`、`cuda` 或 `gpu`（需要对应插件） |
 
 > `--backend vulkan` 需要单独的 `GGML_VULKAN` 构建目录生成的 `kev-backend-vulkan.dll`（默认 CPU 构建目录不含 GPU/Vulkan 库），见 [§7](#7-vulkan-快速使用vulkan-quick-start)。
+> `--backend ik` 需要插件宿主和单独提供的 `kev-backend-ik.dll`（Windows）或 `libkev-backend-ik.so`（Linux）；不会回退到 `cpu` 插件。
 
 ### 6.4 依赖
 

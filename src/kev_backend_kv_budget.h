@@ -2,7 +2,11 @@
 
 #include "kev_backend.h"
 #include "llama.h"
+#ifdef KEV_BITNET_CPU
+#include "llama-ext.h"
+#else
 #include "../third_party/llama.cpp/src/llama-ext.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -55,9 +59,11 @@ bool init(llama_context *& ctx, llama_context_params & params, uint64_t limit,
     const uint32_t step = static_cast<uint32_t>(step64);
     const uint32_t max_units = upper / step;
     const uint32_t original_n_seq_max = params.n_seq_max;
+#ifndef KEV_BITNET_CPU
     bool have_head = false;
     bool lm_head = false;
     unsigned head_changes = 0;
+#endif
 
     // A selected-head creation can permanently fall back to the normal head.
     // Measurements from different head configurations must not share bounds.
@@ -84,6 +90,7 @@ bool init(llama_context *& ctx, llama_context_params & params, uint64_t limit,
                 llama_free(ctx); ctx = nullptr;
                 return false;
             }
+#ifndef KEV_BITNET_CPU
             if (have_head && params.lm_head != lm_head) {
                 if (++head_changes > 1) {
                     error = "context head configuration changed repeatedly during budget search";
@@ -98,6 +105,7 @@ bool init(llama_context *& ctx, llama_context_params & params, uint64_t limit,
                 llama_free(ctx); ctx = nullptr;
                 return true;
             }
+#endif
 
             bytes = 0;
             try {

@@ -29,6 +29,9 @@
 #include "kev_chat_data.h"
 
 #include "llama.h"
+#ifdef KEV_BITNET_CPU
+#include "gguf.h"
+#endif
 
 #include <cstring>
 #include <cstdio>
@@ -57,6 +60,44 @@ KevCpuBackend * as_cpu(kev_backend_t * b) {
 void write_err(char * err, size_t cap, const std::string & msg) {
     if (err && cap) std::snprintf(err, cap, "%s", msg.c_str());
 }
+
+#ifdef KEV_BITNET_CPU
+bool validate_bitnet_model(const char * path, std::string & error) {
+    ggml_context * tensors = nullptr;
+    gguf_context * metadata = gguf_init_from_file(path, {true, &tensors});
+    if (!metadata) {
+        error = "failed to read model metadata: " + std::string(path);
+        return false;
+    }
+    // Do not silently skip type and shape validation for tensors in other shards.
+    if (gguf_find_key(metadata, "split.count") >= 0) {
+        error = "BitNet CPU backend does not support split GGUF models";
+    } else {
+        const int64_t file_type_key = gguf_find_key(metadata, "general.file_type");
+        if (file_type_key >= 0 && gguf_get_kv_type(metadata, file_type_key) == GGUF_TYPE_UINT32) {
+            const uint32_t file_type = gguf_get_val_u32(metadata, file_type_key);
+            if (file_type == LLAMA_FTYPE_MOSTLY_TL1 || file_type == LLAMA_FTYPE_MOSTLY_TL2) {
+                error = "BitNet CPU backend does not support TL1/TL2 model formats";
+            }
+        }
+        for (ggml_tensor * tensor = ggml_get_first_tensor(tensors); tensor; tensor = ggml_get_next_tensor(tensors, tensor)) {
+            if (!error.empty()) break;
+            if (tensor->type == GGML_TYPE_TL1 || tensor->type == GGML_TYPE_TL2 || tensor->type == GGML_TYPE_I8_S) {
+                error = "unsupported BitNet tensor type " + std::string(ggml_type_name(tensor->type)) + ": " + tensor->name;
+                break;
+            }
+            if (tensor->type == GGML_TYPE_I2_S &&
+                (ggml_n_dims(tensor) != 2 || tensor->ne[0] % 128 != 0 || tensor->ne[0] > 5592320 || tensor->ne[1] % 4 != 0)) {
+                error = "unsupported I2_S tensor shape: " + std::string(tensor->name);
+                break;
+            }
+        }
+    }
+    gguf_free(metadata);
+    ggml_free(tensors);
+    return error.empty();
+}
+#endif
 
 // llama.cpp/ggml log bridge: only ERROR passes through to stderr (filters the
 // INFO/WARN metadata/backend dumps that main_server used to suppress via
@@ -95,6 +136,12 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     if (!p) { write_err(err, err_cap, "backend params required"); return 1; }
     if (p->struct_size < offsetof(kev_backend_params, lm_head) + sizeof(p->lm_head)) { write_err(err, err_cap, "backend params struct too small"); return 1; }
     if (!p->model_path) { write_err(err, err_cap, "model_path required"); return 1; }
+#ifdef KEV_BITNET_CPU
+    if (!p->lm_head) { write_err(err, err_cap, "BitNet fork cannot disable the LM head"); return 1; }
+    if (p->struct_size >= offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) && p->n_gpu_layers != 0) {
+        write_err(err, err_cap, "BitNet CPU backend does not support GPU offload"); return 1;
+    }
+#endif
 
     llama_backend_init();
 
@@ -103,6 +150,12 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     // action, mirroring the old main_server llama_log_set placement).
     llama_log_set(kev_cpu_log_filter, nullptr);
 
+#ifdef KEV_BITNET_CPU
+    std::string validation_error;
+    if (!validate_bitnet_model(p->model_path, validation_error)) {
+        write_err(err, err_cap, validation_error); return 1;
+    }
+#endif
     llama_model_params mparams = llama_model_default_params();
     const int n_gpu_layers = p->struct_size >= offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) ? p->n_gpu_layers : 0;
     const int moe_offload = p->struct_size >= offsetof(kev_backend_params, moe_offload) + sizeof(p->moe_offload) ? p->moe_offload : 0;
@@ -127,9 +180,15 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     cparams.n_batch           = (uint32_t) (p->n_batch > 0 ? p->n_batch : 512);
     cparams.n_ubatch          = (uint32_t) (p->n_ubatch > 0 ? p->n_ubatch : 256);
     cparams.n_seq_max         = (uint32_t) kb->n_seq_max;
-    cparams.n_outputs_max_per_seq = (uint32_t) (p->n_outputs_max_per_seq > 0 ? p->n_outputs_max_per_seq : 128);
     cparams.embeddings        = p->embeddings != 0;
+#ifdef KEV_BITNET_CPU
+    // The fork has a per-ubatch limit, not kevcpp's per-sequence limit.
+    // Zero reserves up to n_batch, including all rows when embeddings are on.
+    cparams.n_outputs_max     = 0;
+#else
+    cparams.n_outputs_max_per_seq = (uint32_t) (p->n_outputs_max_per_seq > 0 ? p->n_outputs_max_per_seq : 128);
     cparams.lm_head           = p->lm_head != 0;
+#endif
     cparams.pooling_type      = LLAMA_POOLING_TYPE_NONE;
     cparams.n_threads         = (int32_t) threads;
     cparams.n_threads_batch   = (int32_t) threads;
@@ -456,7 +515,11 @@ KEV_BACKEND_API kev_backend_meta kev_backend_get_meta(void) {
     m.abi_version  = KEV_BACKEND_ABI_VERSION;
     m.name         = "cpu";
     m.device       = "cpu";
+#ifdef KEV_BITNET_CPU
+    m.version      = "kev-backend-cpu-bitnet-i2s";
+#else
     m.version      = "kev-backend-cpu-0.1-static-single-llama";
+#endif
     m.capabilities = KEV_BACKEND_CAP_BATCH_DECODE | KEV_BACKEND_CAP_SEQ_MEMORY | KEV_BACKEND_CAP_HIDDEN_READ
                      | KEV_BACKEND_CAP_LOGITS_READ | KEV_BACKEND_CAP_KV_BUDGET;
     m.struct_size  = sizeof(kev_backend_meta);

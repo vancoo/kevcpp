@@ -40,7 +40,7 @@ Options options(int argc, char ** argv) {
         const std::string key = argv[i];
         if (key == "--prefix-logits") { o.prefix_logits = true; continue; }
         if (key == "--help") {
-            std::printf("usage: kev_prefix_diagnostic --model <gguf> [--backend cpu|vulkan|cuda] "
+            std::printf("usage: kev_prefix_diagnostic --model <gguf> [--backend cpu|ik|vulkan|cuda|gpu] "
                         "[--head selected|full] [--ctx N] [--batch N] [--ubatch N] "
                         "[--gpu-layers N] [--threads N] [--prefix N] [--prefix-logits] "
                         "[--dataset <jsonl> --id <case-id>]\n");

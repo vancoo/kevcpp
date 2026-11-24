@@ -34,14 +34,39 @@ int main(int argc, char ** argv) {
     const uint32_t baseline_ctx = llama_n_ctx(ctx);
     const uint32_t baseline_seq = llama_n_ctx_seq(ctx);
     const uint32_t baseline_batch = llama_n_batch(ctx);
+#ifdef KEV_BITNET_CPU
+    uint64_t memory_bytes = 0, model_bytes = 0, compute_bytes = 0;
+    for (const auto & item : llama_get_memory_breakdown(ctx)) {
+        memory_bytes += item.second.context;
+        model_bytes += item.second.model;
+        compute_bytes += item.second.compute;
+    }
+    if (!memory_bytes || !model_bytes || !compute_bytes) {
+        std::fprintf(stderr, "expected distinct context, model, and compute buffers\n");
+        llama_free(ctx);
+        llama_model_free(model);
+        llama_backend_free();
+        return 1;
+    }
+#endif
     llama_free(ctx);
     ctx = nullptr;
-    const bool ok = kev_backend_kv_budget::init(ctx, params, std::numeric_limits<uint64_t>::max(), create, error);
+    const bool ok = kev_backend_kv_budget::init(ctx, params,
+#ifdef KEV_BITNET_CPU
+        memory_bytes,
+#else
+        std::numeric_limits<uint64_t>::max(),
+#endif
+        create, error);
     const bool same = ok && llama_n_ctx(ctx) == baseline_ctx && llama_n_ctx_seq(ctx) == baseline_seq &&
                       llama_n_batch(ctx) == baseline_batch && baseline_ctx == 1280 && baseline_batch == 1024;
     std::fprintf(stderr, "unbudgeted vs budgeted: n_ctx=%u/%u, n_ctx_seq=%u/%u, n_batch=%u/%u%s%s\n",
                  baseline_ctx, ok ? llama_n_ctx(ctx) : 0, baseline_seq, ok ? llama_n_ctx_seq(ctx) : 0,
-                 baseline_batch, ok ? llama_n_batch(ctx) : 0, error.empty() ? "" : ", error=", error.c_str());
+                  baseline_batch, ok ? llama_n_batch(ctx) : 0, error.empty() ? "" : ", error=", error.c_str());
+#ifdef KEV_BITNET_CPU
+    std::fprintf(stderr, "budgeted context=%llu, excluded model=%llu, excluded compute=%llu bytes\n",
+        (unsigned long long)memory_bytes, (unsigned long long)model_bytes, (unsigned long long)compute_bytes);
+#endif
     if (ctx) llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();

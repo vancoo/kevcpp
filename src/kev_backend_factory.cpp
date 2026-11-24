@@ -325,7 +325,10 @@ static bool load_symbol(PluginHandle & h, const char * name, void ** fn) {
     return *fn != nullptr;
 }
 static void unload_plugin(PluginHandle & h) { if (h.mod) { dlclose(h.mod); h.mod = nullptr; } }
-static const char * dl_error() { return dlerror() ? dlerror() : "dlopen/dlsym failed"; }
+static const char * dl_error() {
+    const char * error = dlerror();
+    return error ? error : "dlopen/dlsym failed";
+}
 #endif
 
 // Wrap a loaded set of factory symbols into a kev::Backend (plugin or in-process).
@@ -434,12 +437,21 @@ static std::unique_ptr<Backend> load_plugin_dll(const std::string & dll_base, st
 std::unique_ptr<Backend> BackendFactory_load(const std::string & name, std::string * err) {
     if (err) err->clear();
 
-    // CPU backend: the only one implemented today.
+    // CPU backend: plugin or in-process implementation.
     if (name == "cpu") {
 #ifdef KEV_BACKEND_USE_DLL
         return load_plugin_dll("kev-backend-cpu", err);
 #else
         return load_cpu_inprocess(err);
+#endif
+    }
+
+    if (name == "ik") {
+#ifdef KEV_BACKEND_USE_DLL
+        return load_plugin_dll("kev-backend-ik", err);
+#else
+        set_err(err, "backend 'ik' requires a plugin-dll host build (KEV_BACKEND_USE_DLL)");
+        return nullptr;
 #endif
     }
 
@@ -486,7 +498,7 @@ std::unique_ptr<Backend> BackendFactory_load(const std::string & name, std::stri
 #endif
     }
 
-    set_err(err, "unknown backend: '" + name + "' (expected 'cpu', 'vulkan', 'cuda', or 'gpu' as extension point)");
+    set_err(err, "unknown backend: '" + name + "' (expected 'cpu', 'ik', 'vulkan', 'cuda', or 'gpu' as extension point)");
     return nullptr;
 }
 
