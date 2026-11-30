@@ -39,15 +39,20 @@ struct KevQuestion {
     std::vector<std::string> keys;
     // Optional LLM2Jev user messages, in the same order as keys (or one for bare noul).
     std::vector<std::string> binary_messages;
+    // Stable head of the message (everything before the per-request state tail).
+    // Used as the global-prefix-cache probe text so checkpoints align with the
+    // shared head instead of the varying state.
+    std::string binary_probe_head;
     bool binary_bare_noul = false;
     bool binary_noul = false;
-    // KEV_BINARY_LETTER=1: choice 走字母 logit 模式 —— binary_messages 只有 1 条
-    // (Context/Choice/Question + 答字母指令), 打分读 A/B/C… 标签 token 的 logit。
+    // Choice and score use a single prompt and A..Z label logits.
     bool letter_choice = false;
 };
 
 struct KevRequest {
     std::string state;
+    // Exact user-message Context section used by the official chat renderer.
+    std::string binary_context;
     std::vector<KevQuestion> questions;
     std::vector<int32_t> labels;   // 每问的 label(仅透传, 判别逻辑不用于算术)
 };

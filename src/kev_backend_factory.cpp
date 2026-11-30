@@ -49,6 +49,9 @@ void set_err(std::string * err, const std::string & msg) { if (err) *err = msg; 
 
 bool Backend::init(const BackendOptions & opt, std::string * err) {
     if (!handle_ || !ops_.init) { set_err(err, "backend not loaded"); return false; }
+    if ((opt.kv_budget_bytes || opt.kv_budget_auto) && !(meta_.capabilities & KEV_BACKEND_CAP_KV_BUDGET)) {
+        set_err(err, "backend does not support context memory budgeting"); return false;
+    }
     kev_backend_params p{};
     p.struct_size           = sizeof(kev_backend_params);
     p.model_path            = opt.model_path.c_str();
@@ -65,6 +68,9 @@ bool Backend::init(const BackendOptions & opt, std::string * err) {
     p.lm_head               = opt.lm_head;
     p.n_gpu_layers          = opt.n_gpu_layers;
     p.moe_offload           = opt.moe_offload;
+    p.allow_selected_logits = opt.allow_selected_logits ? 1 : 0;
+    p.kv_budget_bytes       = opt.kv_budget_bytes;
+    p.kv_budget_auto        = opt.kv_budget_auto ? 1 : 0;
 
     char ebuf[1024] = {0};
     if (ops_.init(handle_, &p, ebuf, sizeof(ebuf)) != 0) {
@@ -319,7 +325,10 @@ static bool load_symbol(PluginHandle & h, const char * name, void ** fn) {
     return *fn != nullptr;
 }
 static void unload_plugin(PluginHandle & h) { if (h.mod) { dlclose(h.mod); h.mod = nullptr; } }
-static const char * dl_error() { return dlerror() ? dlerror() : "dlopen/dlsym failed"; }
+static const char * dl_error() {
+    const char * error = dlerror();
+    return error ? error : "dlopen/dlsym failed";
+}
 #endif
 
 // Wrap a loaded set of factory symbols into a kev::Backend (plugin or in-process).
@@ -428,7 +437,7 @@ static std::unique_ptr<Backend> load_plugin_dll(const std::string & dll_base, st
 std::unique_ptr<Backend> BackendFactory_load(const std::string & name, std::string * err) {
     if (err) err->clear();
 
-    // CPU backend: the only one implemented today.
+    // CPU backend: plugin or in-process implementation.
     if (name == "cpu") {
 #ifdef KEV_BACKEND_USE_DLL
         return load_plugin_dll("kev-backend-cpu", err);
@@ -437,9 +446,26 @@ std::unique_ptr<Backend> BackendFactory_load(const std::string & name, std::stri
 #endif
     }
 
+    if (name == "ik") {
+#ifdef KEV_BACKEND_USE_DLL
+        return load_plugin_dll("kev-backend-ik", err);
+#else
+        set_err(err, "backend 'ik' requires a plugin-dll host build (KEV_BACKEND_USE_DLL)");
+        return nullptr;
+#endif
+    }
+
     // GPU / CUDA / Vulkan: loaded as a plugin dll (when KEV_BACKEND_USE_DLL) or
     // an in-process HIP backend when the build co-links GGML_HIP (single-llama
     // in-process, mirrors the CPU in-process path).
+    if (name == "sensenova-vulkan" || name == "sensenova-cuda" || name == "sensenova-cpu") {
+#ifdef KEV_BACKEND_USE_DLL
+        return load_plugin_dll("kev-backend-" + name, err);
+#else
+        set_err(err, "backend '" + name + "' requires a plugin-dll host build");
+        return nullptr;
+#endif
+    }
     if (name == "vulkan") {
 #ifdef KEV_BACKEND_USE_DLL
         // Vulkan uses its OWN dll (kev-backend-vulkan.dll, GGML_VULKAN build),
@@ -480,7 +506,7 @@ std::unique_ptr<Backend> BackendFactory_load(const std::string & name, std::stri
 #endif
     }
 
-    set_err(err, "unknown backend: '" + name + "' (expected 'cpu', 'vulkan', 'cuda', or 'gpu' as extension point)");
+    set_err(err, "unknown backend: '" + name + "' (expected 'cpu', 'ik', 'vulkan', 'cuda', or 'gpu')");
     return nullptr;
 }
 

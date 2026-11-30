@@ -7,10 +7,10 @@
 // layout) inside KevModel.
 //
 // Factory name -> plugin mapping:
-//   "cpu"            -> kev-backend-cpu    (built)
-//   "gpu"/"cuda"/"vulkan" -> kev-backend-gpu (extension point; NOT built yet —
-//                          returns the clear "not built / use --backend cpu" error)
-//   anything else     -> clear "unknown backend" error
+//   "cpu"              -> kev-backend-cpu or in-process CPU
+//   "ik"               -> kev-backend-ik (plugin host only)
+//   "gpu"/"cuda"/"vulkan" -> their respective backend plugins
+//   anything else       -> clear "unknown backend" error
 #pragma once
 
 #include "kev_backend.h"
@@ -40,6 +40,9 @@ struct BackendOptions {
     // MoE 专家 offload(透传给 kev_backend_params; 见 kev_backend.h)。
     int         n_gpu_layers = 0;   // 0 = 全 CPU; 负 = 全 GPU; 正 = N 层 GPU
     int         moe_offload  = 0;   // 1 = MoE 专家张量强制留 host RAM, 其余按 n_gpu_layers
+    bool        allow_selected_logits = false;
+    uint64_t    kv_budget_bytes = 0; // context memory buffers only; not a peak-memory limit
+    bool        kv_budget_auto = false; // backend derives budget from the full split-aware model size
 };
 
 // A single branch for batch decode (backend-ABI flavor; llama_seq_id is int).
@@ -136,6 +139,7 @@ public:
     // B2: whether the loaded backend ABI provides decode_multi_seq (single-ctx
     // multi-seq batched decode primitive). False -> host falls back to serial.
     bool supports_multi_seq() const { return handle_ != nullptr && ops_.decode_multi_seq != nullptr; }
+    bool supports_seq_copy() const { return handle_ != nullptr && (meta_.capabilities & KEV_BACKEND_CAP_SEQ_MEMORY) != 0; }
     void close();
 
 private:

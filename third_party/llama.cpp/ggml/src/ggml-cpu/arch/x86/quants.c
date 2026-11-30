@@ -1328,7 +1328,7 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     // 本 CPU (Zen5) 支持 AVX-VNNI (_mm256_dpbusd_avx_epi32 = vpdpbusd, 256-bit), 但 avxvnniint8=0,
     // 即 _mm256_dpbssd_epi32 会 illegal-instruction; 且 MSVC 不暴露 512-bit (zmm) VNNI 内建函数。
     // 故用 AVX-VNNI vpdpbusd + sign-trick (ax=sign(qx,qx), sy=sign(qy,qx)) 实现 signed int8 dot,
-    // 2 block / 64B / iter 展开。默认开启 (new)；设 KEV_Q8_AVX512=0 回退到旧 maddubs-AVX2 路径 (A/B)。
+    // 2 block / 64B / iter 展开；CPU 不支持时回退到 maddubs-AVX2 路径。
     {
         static int use_avxvnni = -1;
         if (use_avxvnni < 0) {
@@ -1342,9 +1342,7 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
             __cpuid_count(7, 1, eax, ebx, ecx, edx);
             ok = (eax >> 4) & 1;
 #endif
-            const char * ev = getenv("KEV_Q8_AVX512");
-            int want = (ev != NULL) ? (atoi(ev) != 0) : 1;   // 默认开(前提 CPU 支持)
-            use_avxvnni = (ok && want) ? 1 : 0;
+            use_avxvnni = ok ? 1 : 0;
         }
         if (use_avxvnni) {
             const __m256i zero = _mm256_setzero_si256();

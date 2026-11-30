@@ -86,6 +86,26 @@ def test_validation_422():
     assert post({"state": "x", "model": "m", "questions": {"q": {"type": "bogus", "instructions": "i"}}})[0] == 422
     assert post({"state": "x", "model": "m", "questions": {}})[0] == 422
     assert post({"state": "x", "model": "m", "questions": {"q": {"type": "choice", "instructions": "i", "criteria": {f"o{i}": None for i in range(256)}}}})[0] == 422
+    code, body = post({"state": "x", "questions": {"q": {"type": "score", "criteria": [str(i) for i in range(27)]}}})
+    assert code == 422 and "1..26" in str(body)
+
+def test_twenty_six_letter_options():
+    for qtype, criteria in (("choice", {f"o{i}": None for i in range(26)}),
+                            ("score", [str(i) for i in range(26)])):
+        code, body = post({"state": "x", "questions": {"q": {"type": qtype, "criteria": criteria}}})
+        assert code == 200 and len(body["answers"]["q"]["probabilities"]) == 26
+
+def test_large_choice_binary_fallback():
+    criteria = {f"option_{i:02d}": None for i in reversed(range(27))}
+    code, body = post({"state": "Select one option.", "questions": {
+        "q": {"type": "choice", "instructions": "Which option is best?", "criteria": criteria}}})
+    assert code == 200, body
+    answer = body["answers"]["q"]
+    probs = answer["probabilities"]
+    assert set(probs) == set(criteria) and answer["choice"] in criteria
+    assert all(math.isfinite(p) and 0 <= p <= 1 for p in probs.values())
+    assert math.isclose(sum(probs.values()), 1.0, abs_tol=0.002)
+    assert probs[answer["choice"]] == max(probs.values())
 
 def test_packed_equals_separate():
     qs = {"a": {"type": "noul", "instructions": "Is the weather described as nice?"},
@@ -111,6 +131,8 @@ check("structured_instructions_and_criteria", test_structured_instructions_and_c
 check("noul_score_and_object_state", test_noul_score_and_object_state)
 check("optional_instructions_and_one_level_score", test_optional_instructions_and_one_level_score)
 check("validation_422", test_validation_422)
+check("twenty_six_letter_options", test_twenty_six_letter_options)
+check("large_choice_binary_fallback", test_large_choice_binary_fallback)
 check("packed_equals_separate", test_packed_equals_separate)
 check("models", test_models)
 print(f"RESULT: {passing} passed, {len(failing)} failed" + ((" -> " + ", ".join(failing)) if failing else " -> ALL PASS"))

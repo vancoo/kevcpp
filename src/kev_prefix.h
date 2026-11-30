@@ -24,6 +24,15 @@ struct PrefixMatch {
     int  evict_seq = -1;      // 未命中时: 需先 seq_clear 再 prefill 的旧槽(可能为全新未用槽)
 };
 
+struct PrefixCacheSnapshot {
+    int capacity = 0;
+    int cached_prefixes = 0;
+    uint64_t lookups = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+};
+
 class PrefixLRU {
 public:
     // capacity = 可并行缓存的前缀数(= 分配的 seq slot 数); 每个 slot 优先从 base_seq 递增分配。
@@ -31,7 +40,7 @@ public:
 
     // 查找请求 ids(整条 prompt token ids)是否与某缓存槽有足够长公共前缀。
     // ids 恒为"待测请求的整条 prompt"; 对每个缓存槽逐位比对求 LCP, 取最长者。
-    // min_lcp: 命中所需最小 LCP 长度。命中返回 {hit=true, seq, lcp=原 LCP}; 否则
+    // 缓存必须比 ids 短, 以确保续算至少一个 token。min_lcp 为命中所需最小长度; 否则
     // 返回 {hit=false, evict_seq=待 prefill 的槽}(LRU 淘汰)供调用方 prefill + register。
     PrefixMatch lookup(const std::vector<int32_t> & ids, int min_lcp);
 
@@ -46,6 +55,7 @@ public:
 
     // 索引当前缓存 content (用于诊断/测试): seq -> 缓存的 token ids
     std::vector<std::pair<int, std::vector<int32_t>>> contents() const;
+    PrefixCacheSnapshot snapshot() const;
 
 private:
     int capacity_;
@@ -53,6 +63,7 @@ private:
     struct Entry { std::vector<int32_t> ids; int seq; long long last_use; };
     std::vector<Entry> entries_;
     long long clock_ = 0;
+    uint64_t lookups_ = 0, hits_ = 0, misses_ = 0, evictions_ = 0;
 };
 
 } // namespace kev

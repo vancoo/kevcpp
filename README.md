@@ -41,8 +41,8 @@ JevBench 231 道公开题（easy/hard/original），letter 决策模式。
 （除 kevcpp 外的数据引自 LLM2Jev 的 [JevBench 报告](../llm2jev/docs/en/jevbench.md)。）
 
 - **kevcpp 4B 准确率与 LLM2Jev 持平**（76.6% vs 76.2%），显著高于同源的 kev 4B（66.2%）与 kev 8B（71.4%）。
-- **跨平台/后端一致**：Windows（Vulkan/CPU）与 Linux（CPU/CUDA）准确率差异 ≤2 题（±1% 内，数值噪声）；
-  CUDA 后端完全确定（4B 三次复测逐题 0 差异）。
+- 上述 Qwen 测试中，Windows（Vulkan/CPU）与 Linux（CPU/CUDA）正确数差异不超过 2 题；
+  4B CUDA 三次复测逐题一致。这不保证其他模型或后端的数值一致。
 
 ### 1.2 延迟（Latency）
 
@@ -54,7 +54,7 @@ Qwen3.5-4B，231 题（kevcpp 为 Linux / RTX 5090 CUDA 实测）：
 | **kevcpp（CUDA，RTX 5090）** | **0.043** | **0.296** |
 | LLM2Jev（自报） | 0.048 | 0.346 |
 
-kevcpp 各后端全量数据（correct/231 | P50 | P95，单位秒）：
+历史测试数据（并非此次 v0.9.0 合并后的复测；correct/231 | P50 | P95，单位秒）：
 
 | 配置 | 0.8B Q8\\_0 | 2B Q8\\_0 | 4B Q6\\_K |
 | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ JevBench 231 题按题型分为 **choice**（多选一，139 题）、**noul**�
 要点：
 
 - **模型规模是准确率的主导因素**：0.8B→4B 各题型准确率普遍 +20–28pt；题型间 choice/noul 接近，score 样本小（18 题）波动大。
-- **各题型跨后端/平台一致**（±1\~2 题数值噪声），延迟与全局 P50 同比例缩放。
+- 上表 Qwen 测试的各题型跨后端/平台差异较小；这不保证其他模型或后端的数值一致。
 - choice 题延迟最低，noul/score 稍高（观察值；与其请求 token 序列更长相符，未单独归因验证）。
 
 ### 1.4 跨模型族验证：Gemma E2B（Win / Vulkan）
@@ -138,6 +138,14 @@ JevBench 231 题按题型分为 **choice**（多选一，139 题）、**noul**�
 - 优势题型（fact/tool_selection/routing_hard 满分）与短板题型（temporal_numeric/probability）
   与 Qwen 系分布不同，属模型能力差异，非管线问题。
 
+### 1.5 SenseNova-Loop-9B（v0.9.0）
+
+使用 `SenseNova-Loop-9B-Q4_K_M.gguf`，CPU、CUDA 和 Vulkan 插件均完成真实模型功能测试。
+Linux / RTX 5090 D 的 CUDA 自动路由服务完成 JevBench 231 题：**188/231**，无请求失败，
+HTTP 延迟 P50 0.146s、P95 0.890s。CPU 尚未完成完整题集评测；此前 Vulkan 完整题集结果
+为 190/231，但并非当前自动路由版本的严格对照。层卸载数量不代表所有计算均在 GPU 上，
+这些结果也不证明不同后端的 logits 数值等价。
+
 ---
 
 ## 2. 快速使用（Quick Start）
@@ -158,7 +166,7 @@ GPU 后端在独立构建目录编译（`n_gpu_layers=-1` 整模型 offload）�
 cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release \
   -DKEV_BUILD_BACKEND_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build-cuda --config Release -j
-# 产物: build-cuda/kev-backend-cuda.so（dlopen 查找 libkev-backend-cuda.so，需符号链接或重命名）
+# 产物: build-cuda/libkev-backend-cuda.so
 ```
 
 ```powershell
@@ -174,7 +182,7 @@ cmake --build build\vulkan-exp --config Release
 # CPU 后端（默认）
 ./build/bin/kevcpp --model Qwen3.5-4B-Q6_K.gguf --port 8008
 
-# CUDA 后端（把 kev-backend-cuda.so 置于可搜索路径）
+# CUDA 后端（把 libkev-backend-cuda.so 置于可搜索路径）
 export LD_LIBRARY_PATH=./build-cuda:$LD_LIBRARY_PATH
 ./build/bin/kevcpp --model Qwen3.5-4B-Q6_K.gguf --port 8008 --backend cuda
 
@@ -187,32 +195,46 @@ build\bin\Release\kevcpp.exe --model Qwen3.5-4B-Q6_K.gguf --port 8008 --backend 
 - **POST `/v1/systemone`**：kev 相同的 JSON schema（`state` + `questions`），返回 `answers.decision`。
 - **GET `/v1/models`**：模型/后端信息（`backend_name`/`device`/`version`）。
 
-### 2.3 可用参数
+v0.9.0 服务不提供内置认证，也不读取 `KEV_API_KEY`。请仅监听可信接口，或通过带认证和
+TLS 的代理对外提供服务。
+
+### 2.3 SenseNova 插件
+
+SenseNova-Loop 需要为所选硬件单独构建插件；普通模型插件和 SenseNova 插件保持各自名称。
+宿主读取 GGUF 架构，并将 `--backend cpu`、`cuda` 或 `vulkan` 自动路由到对应插件：
+
+```bash
+# CPU 示例；CUDA/Vulkan 将 CPU 改为 CUDA/VULKAN，使用独立构建目录
+cmake -S cmake/sensenova -B build-sensenova-cpu -DKEV_SENSENOVA_DEVICE=CPU
+cmake --build build-sensenova-cpu --config Release --target kev-backend-sensenova-cpu
+```
+
+Windows 将插件 DLL 放在宿主旁边；Linux 将插件目录加入 `LD_LIBRARY_PATH`。缺少插件或所选
+GPU 不可用时启动失败，不会静默切换硬件。CPU 不允许非零 `--gpu-layers`；CUDA/Vulkan 需要
+非零 GPU 层数。SenseNova 当前禁用非空序列复制，不支持自动 KV 预算、活动 LoRA 或 MoE 专家
+RAM offload。显式 KV 预算在上下文分配后检查，并非峰值内存上限。构建、测试和其他限制见
+[SenseNova 插件说明](cmake/sensenova/README.md)。
+
+### 2.4 可用参数
 
 | 选项 | 说明 |
 | --- | --- |
 | `--model <gguf>` | 模型路径（必填） |
 | `--host ip` / `--port p` | 监听地址/端口（默认 `127.0.0.1:8008`） |
-| `--backend <name>` | `cpu`（默认）/ `cuda` / `vulkan`（需对应后端插件） |
+| `--backend <name>` | `cpu`（默认）/ `cuda` / `vulkan`；另有 `ik`（BitNet CPU）及 HIP `gpu`，需对应插件 |
 | `--threads N` / `-t N` | 计算线程（0/未设 = 自动探测，上限 32） |
 | `--ctx N` | 上下文大小（默认 8192；长输入可调大） |
 | `--max-concurrency N` | 最大并发（默认 8） |
 | `--prefix-capacity N` | 全局前缀 KV 缓存槽数 |
+| `--no-prefix-reuse` | 禁用全局前缀复用 |
+| `--kv-budget-bytes N` | 显式设置上下文预算；SenseNova 仅在分配后检查固定上下文 |
 | `--n-batch N` / `--n-ubatch N` | 批处理大小（默认 512 / 256） |
 | `--gpu-layers N` | GPU offload 层数（GPU 后端默认 -1 全部） |
-| `--decide-config <json>` / `--decide-token <t>` | 决策配置 / 决策 token |
 | `--moe-mode <m>` | MoE 专家模式 |
-| `--lora <gguf>` / `--lora-scale f` / `--temperature f` | LoRA 叠加 / 采样温度 |
-| `--opt-end <tok>` | 可选结束 token |
-| `--kev-probe-cpu-variant <dll>` | 内部：KAT 探测子进程模式（勿手动使用） |
 | `--quiet` | 静默日志 |
 
-环境变量：
-
-| 变量 | 说明 |
-| --- | --- |
-| `KEV_CPU_VARIANT` | CPU 变体选择：`auto`（默认，KAT 自动门控）/ `off` / `<tag>`（强制指定，仍经 KAT） |
-| `KEV_BINARY_SCORING` / `KEV_BINARY_LETTER` | letter 二分打分模式（基准测试使用） |
+与 v0.7.1 不同，此版本不提供 `--lora`、`--lora-scale`、`--decide-config`、
+`--temperature`、`--opt-end` 或 `--decide-token` 服务端参数。
 
 ---
 
@@ -236,8 +258,6 @@ parse（/v1/systemone JSON）
   稳态每请求恰好一次 `llama_decode`。
 - **可插拔后端 C-ABI**（`kev_backend.h`）：宿主 `kevcpp` 不链接 llama（llama-free），经版本化 ABI 加载
   CPU/CUDA/Vulkan 后端插件（single-llama rule）。
-- **运行时 CPU 变体选择 + KAT 门控**（v0.7.0，`8f27b4e`）：启动时枚举全部 `ggml-cpu-*` 变体，按 cpuid 分数降序
-  在子进程跑 GEMM 数值自检（KAT），与 x64 标量参考比对通过者才启用——数值错误的 VNNI 变体被自动拒绝。
 
 ---
 
@@ -273,11 +293,9 @@ parse（/v1/systemone JSON）
 2. **单次前向多选项**：llm2jev 的 yes/no 逐候选打分对 N 个候选要 N 个 prompt（靠 RadixCache 缓解为增量 prefill）；
    kevcpp 把候选合并进单 prompt，**一次 prefill 同时取得全部选项概率**，算法上更省。
 3. **selected LM head 剪枝**：只计算决策所需 letter 行的 lm\_head 投影，跳过 151k 全词表投影与 gather。
-4. **运行时 ISA 变体 KAT 门控**（独有）：多 ISA 分发不再依赖手工剪枝——启动时数值自检自动拒绝错误内核
-   （VNNI bug 在 Win/Linux 均复现并均被 KAT 拦截），可安全地把全部 CPU 变体一起分发。
-5. **跨平台三后端**：同一 ABI 下 CPU/CUDA/Vulkan 可插拔，覆盖 Windows（AMD iGPU Vulkan）与 Linux
+4. **跨平台三后端**：同一 ABI 下 CPU/CUDA/Vulkan 可插拔，覆盖 Windows（AMD iGPU Vulkan）与 Linux
    （9950X CPU / RTX CUDA），llm2jev 不支持 Windows/AMD iGPU 路径。
-6. **确定性**：CUDA 后端多次复测逐题 0 差异，利于回归测试与结果审计。
+5. **确定性**：历史 Qwen CUDA 测试多次复测逐题 0 差异，不能保证所有版本或模型一致。
 
 ---
 
@@ -285,7 +303,8 @@ parse（/v1/systemone JSON）
 
 - 本仓库为**发版仓库**：只包含已确定的发布版本内容；研发过程、实验记录与调研材料保留在 kevcpp 研发仓库
   （`E:\van\projects\kevcpp`），确认发版后才同步到此处。
-- 当前版本：`v0.7.0-cpu-runtime-kat`（运行时 CPU 变体选择 + KAT 门控）。
+- 当前代码同步自 `v0.9.0-sensenova-backend`（SenseNova 硬件自动路由）。v0.7.1 的运行时 CPU
+  变体 KAT 门控和动态 GPU 注册修复不包含在该源版本中。
 - 历史版本：`v0.6.0-cuda-backend`（CUDA 后端）；`v0.5.1-letter-selected-rows`（letter + selected-head 基线）；
   `v0.5.0-letter-logit`；`v0.4.0-binary-prefix-reuse`；`v0.3.0-logist`。
 - `CHANGELOG.md` — 版本变化记录。

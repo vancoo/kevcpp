@@ -30,25 +30,8 @@ struct Result {
     std::array<float, 2> logits{};
 };
 
-bool set_env(const char * name, const char * value) {
-#ifdef _WIN32
-    return _putenv_s(name, value ? value : "") == 0;
-#else
-    return value ? setenv(name, value, 1) == 0 : unsetenv(name) == 0;
-#endif
-}
-
 bool collect(const char * model, bool selected, const std::vector<Prompt> & prompts,
              std::vector<Result> & results) {
-    if (!set_env("KEV_SELECTED_LM_HEAD", selected ? "1" : nullptr) ||
-        !set_env("KEV_BINARY_SCORING", "1") ||
-        !set_env("KEV_BINARY_TWO_POS", nullptr) ||
-        !set_env("KEV_DECIDE", nullptr) || !set_env("KEV_LBL", nullptr) ||
-        !set_env("KEV_NONCAUSAL", nullptr)) {
-        std::fprintf(stderr, "failed to configure probe environment\n");
-        return false;
-    }
-
     std::string err;
     auto backend = kev::BackendFactory_load("vulkan", &err);
     if (!backend) {
@@ -65,6 +48,7 @@ bool collect(const char * model, bool selected, const std::vector<Prompt> & prom
     opt.embeddings = 1;
     opt.lm_head = 1;
     opt.n_gpu_layers = -1;
+    opt.allow_selected_logits = selected;
     if (!backend->init(opt, &err)) {
         std::fprintf(stderr, "%s init failed: %s\n", selected ? "selected" : "baseline", err.c_str());
         return false;
@@ -80,6 +64,11 @@ bool collect(const char * model, bool selected, const std::vector<Prompt> & prom
     const auto yes = kev::tokenize(feeder, "yes", false, false);
     if (no.size() != 1 || yes.size() != 1 || no[0] < 0 || yes[0] < 0 || no[0] == yes[0]) {
         std::fprintf(stderr, "binary labels must be distinct single tokens\n");
+        return false;
+    }
+    const auto unrelated = kev::tokenize(feeder, "the", false, false);
+    if (unrelated.size() != 1) {
+        std::fprintf(stderr, "probe requires a single unrelated token\n");
         return false;
     }
 
@@ -115,6 +104,12 @@ bool collect(const char * model, bool selected, const std::vector<Prompt> & prom
                 std::fprintf(stderr, "%s read %s failed: %s\n", prompt.name, i ? "yes" : "no", err.c_str());
                 return false;
             }
+        }
+        float unused = 0.0f;
+        const bool full_head = backend->read_logits(-1, unrelated[0], &unused, &err);
+        if (full_head == selected) {
+            std::fprintf(stderr, "%s head mode was not activated as requested\n", selected ? "selected" : "full");
+            return false;
         }
         results.push_back(std::move(result));
     }

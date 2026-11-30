@@ -28,14 +28,6 @@ struct Score {
     double yes = 0;
 };
 
-bool set_env(const char * name, const char * value) {
-#ifdef _WIN32
-    return _putenv_s(name, value ? value : "") == 0;
-#else
-    return value ? setenv(name, value, 1) == 0 : unsetenv(name) == 0;
-#endif
-}
-
 bool decode(kev::Backend & backend, const std::vector<int32_t> & tokens,
             size_t begin, size_t end, int seq, std::string & err) {
     for (size_t pos = begin; pos < end; pos += kBatch) {
@@ -119,7 +111,7 @@ bool run_model(const std::string & model) {
         return false;
     }
     const std::array<int32_t, 2> labels = {no[0], yes[0]};
-    std::printf("model=%s batch=%d capacity=%d no_id=%d yes_id=%d selected_lm_head=1\n",
+    std::printf("model=%s batch=%d capacity=%d no_id=%d yes_id=%d selected_lm_head=0\n",
                 model.c_str(), kBatch, capacity, labels[0], labels[1]);
 
     std::string long_state;
@@ -244,12 +236,6 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "expected --model <gguf> for each model\n");
             return 2;
         }
-    }
-    if (!set_env("KEV_SELECTED_LM_HEAD", "1") || !set_env("KEV_BINARY_SCORING", "1") ||
-        !set_env("KEV_BINARY_TWO_POS", nullptr) || !set_env("KEV_DECIDE", nullptr) ||
-        !set_env("KEV_LBL", nullptr) || !set_env("KEV_NONCAUSAL", nullptr)) {
-        std::fprintf(stderr, "failed to configure probe environment\n");
-        return 1;
     }
     for (int i = 1; i < argc; i += 2) {
         if (!run_model(argv[i + 1])) return 1;
