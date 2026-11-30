@@ -1,6 +1,7 @@
 // kev_model.cpp
 #include "kev_model.h"
 #include "kev_config.h"
+#include "kev_gguf_arch.h"
 // NOTE: llama-free host. No #include "llama.h" here — all llama coupling
 // (decode/encode/tokenize) goes through the kev::Backend abstraction
 // (single-llama rule, see docs/portable_backend_deployment.md).
@@ -69,9 +70,20 @@ bool KevModel::init(const KevModelOptions & opt, std::string * err) {
 
     calibrate_ = false;
 
-    // Pluggable backend: load by name (default "cpu"), then init it with the
-    // same llama parameters the legacy single-module KevModel used.
-    backend_ = BackendFactory_load(opt.backend.empty() ? std::string("cpu") : opt.backend, err);
+    const std::string requested = opt.backend.empty() ? "cpu" : opt.backend;
+    std::string selected;
+    if (!resolve_model_backend(requested, opt.model_path, selected, err)) return false;
+    const bool sensenova = selected == "sensenova-cpu" || selected == "sensenova-vulkan" || selected == "sensenova-cuda";
+    if (sensenova && opt.moe_offload && !opt.moe_offload_default) {
+        if (err) *err = "selected backend '" + selected + "' does not support MoE expert offload";
+        return false;
+    }
+    if (sensenova && opt.kv_budget_auto && !opt.kv_budget_auto_default) {
+        if (err) *err = "selected backend '" + selected + "' does not support automatic KV budgets";
+        return false;
+    }
+    if (selected != requested) std::fprintf(stderr, "kev_model: hardware '%s' selected backend '%s' for model architecture\n", requested.c_str(), selected.c_str());
+    backend_ = BackendFactory_load(selected, err);
     if (!backend_) {
         if (err && err->empty()) *err = "failed to load backend: " + opt.backend;
         return false;
@@ -90,10 +102,10 @@ bool KevModel::init(const KevModelOptions & opt, std::string * err) {
     bopt.lm_head           = 1;
     // MoE 专家 offload: 透传 n_gpu_layers 与 moe_offload(见 kev_backend.h)。
     bopt.n_gpu_layers      = opt.n_gpu_layers;
-    bopt.moe_offload       = opt.moe_offload;
+    bopt.moe_offload       = sensenova && opt.moe_offload_default ? 0 : opt.moe_offload;
     bopt.allow_selected_logits = opt.allow_selected_logits;
     bopt.kv_budget_bytes   = opt.kv_budget_bytes;
-    bopt.kv_budget_auto    = opt.kv_budget_auto;
+    bopt.kv_budget_auto    = sensenova && opt.kv_budget_auto_default ? false : opt.kv_budget_auto;
     if (!backend_->init(bopt, err)) return false;
 
     // B2: 批量调度器(仅在启用且后端支持单 ctx 多 seq decode 时创建)。单 worker 集中
@@ -692,7 +704,7 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
                              const std::string & probe_text, int & seq, size_t & len) {
         seq = -1;
         len = 0;
-        if (!global_prefix_reuse_enabled_ || !decision_.cache_prefix || probe_text.empty() || prompt.size() < 2) return;
+        if (!backend_->supports_seq_copy() || !global_prefix_reuse_enabled_ || !decision_.cache_prefix || probe_text.empty() || prompt.size() < 2) return;
         std::string probe, probe_err;
         if (!backend_->render_chat(system, probe_text, &probe, &probe_err)) return;
         const auto probe_ids = tok(probe, true);
@@ -840,7 +852,7 @@ KevModel::ProbsResult KevModel::probs_binary(const KevRequest & req, std::string
         // Sequence 0 holds the complete question-local checkpoint, never a
         // truncated recurrent state copied from a longer global checkpoint.
         size_t prefix_len = 0;
-        if (task_count > 1) {
+        if (task_count > 1 && backend_->supports_seq_copy()) {
             prefix_len = prompts[0].size() - 1;
             for (int j = 1; j < task_count; ++j) {
                 prefix_len = std::min(prefix_len, prompts[j].size() - 1);

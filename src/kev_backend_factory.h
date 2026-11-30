@@ -139,6 +139,7 @@ public:
     // B2: whether the loaded backend ABI provides decode_multi_seq (single-ctx
     // multi-seq batched decode primitive). False -> host falls back to serial.
     bool supports_multi_seq() const { return handle_ != nullptr && ops_.decode_multi_seq != nullptr; }
+    bool supports_seq_copy() const { return handle_ != nullptr && (meta_.capabilities & KEV_BACKEND_CAP_SEQ_MEMORY) != 0; }
     void close();
 
 private:

@@ -225,6 +225,10 @@ if (MSVC)
 endif()
 add_test(NAME model_file_size COMMAND test_model_file_size)
 
+add_executable(test_gguf_arch tests/test_gguf_arch.cpp)
+target_compile_features(test_gguf_arch PRIVATE cxx_std_17)
+add_test(NAME gguf_arch COMMAND test_gguf_arch)
+
 #
 # llama.cpp is vendored as a full copy under third_party/llama.cpp.
 # Using add_subdirectory() makes LLAMA_STANDALONE=OFF inside, so the copy's
@@ -262,6 +266,74 @@ target_compile_features(kev-jinja PRIVATE cxx_std_17)
 if (MSVC)
     target_compile_options(kev-jinja PRIVATE /utf-8)
 endif()
+
+add_executable(test_model_prefix tests/test_model_prefix.cpp
+    src/kev_api.cpp src/kev_model.cpp src/kev_batch.cpp src/kev_config.cpp
+    src/kev_prefix.cpp src/kev_encode.cpp src/kev_backend_factory.cpp src/kev_chat_template.cpp)
+target_compile_definitions(test_model_prefix PRIVATE KEV_BACKEND_BUILD)
+target_compile_features(test_model_prefix PRIVATE cxx_std_17)
+target_include_directories(test_model_prefix PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama-jinja
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor)
+target_link_libraries(test_model_prefix PRIVATE kev-jinja ${CMAKE_DL_LIBS})
+if (MSVC)
+    target_compile_options(test_model_prefix PRIVATE /utf-8)
+endif()
+add_test(NAME model_prefix COMMAND test_model_prefix)
+
+# Isolated fake plugins exercise real KevModel and dynamic factory dispatch.
+foreach(_plugin cpu vulkan cuda gpu ik sensenova-cpu sensenova-vulkan sensenova-cuda)
+    add_library(test-routing-${_plugin} SHARED tests/test_model_routing_plugin.cpp)
+    target_compile_definitions(test-routing-${_plugin} PRIVATE KEV_BACKEND_BUILD KEV_ROUTING_PLUGIN_NAME="${_plugin}")
+    target_compile_features(test-routing-${_plugin} PRIVATE cxx_std_17)
+    if (MSVC)
+        target_compile_options(test-routing-${_plugin} PRIVATE /utf-8)
+    endif()
+    set_target_properties(test-routing-${_plugin} PROPERTIES OUTPUT_NAME "kev-backend-${_plugin}"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/plugins"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/plugins"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/plugins")
+endforeach()
+foreach(_plugin cpu vulkan cuda)
+    add_library(test-routing-missing-${_plugin} SHARED tests/test_model_routing_plugin.cpp)
+    target_compile_definitions(test-routing-missing-${_plugin} PRIVATE KEV_BACKEND_BUILD KEV_ROUTING_PLUGIN_NAME="${_plugin}")
+    target_compile_features(test-routing-missing-${_plugin} PRIVATE cxx_std_17)
+    if (MSVC)
+        target_compile_options(test-routing-missing-${_plugin} PRIVATE /utf-8)
+    endif()
+    set_target_properties(test-routing-missing-${_plugin} PROPERTIES OUTPUT_NAME "kev-backend-${_plugin}"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/missing"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/missing"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/missing")
+endforeach()
+add_executable(test_model_routing tests/test_model_routing.cpp
+    src/kev_model.cpp src/kev_batch.cpp src/kev_config.cpp src/kev_prefix.cpp
+    src/kev_encode.cpp src/kev_backend_factory.cpp src/kev_chat_template.cpp)
+target_compile_definitions(test_model_routing PRIVATE KEV_BACKEND_USE_DLL)
+target_compile_features(test_model_routing PRIVATE cxx_std_17)
+target_include_directories(test_model_routing PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama-jinja
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor)
+target_link_libraries(test_model_routing PRIVATE kev-jinja ${CMAKE_DL_LIBS})
+set_target_properties(test_model_routing PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/host")
+if (MSVC)
+    target_compile_options(test_model_routing PRIVATE /utf-8)
+endif()
+foreach(_plugin cpu vulkan cuda gpu ik sensenova-cpu sensenova-vulkan sensenova-cuda)
+    add_dependencies(test_model_routing test-routing-${_plugin})
+endforeach()
+foreach(_plugin cpu vulkan cuda)
+    add_dependencies(test_model_routing test-routing-missing-${_plugin})
+endforeach()
+if (WIN32)
+    set(_routing_search_path PATH)
+else()
+    set(_routing_search_path LD_LIBRARY_PATH)
+endif()
+add_test(NAME model_routing COMMAND ${CMAKE_COMMAND} -E env
+    "${_routing_search_path}=$<TARGET_FILE_DIR:test-routing-cpu>" $<TARGET_FILE:test_model_routing> full)
+add_test(NAME model_routing_missing COMMAND ${CMAKE_COMMAND} -E env
+    "${_routing_search_path}=$<TARGET_FILE_DIR:test-routing-missing-cpu>" $<TARGET_FILE:test_model_routing> missing)
+set_tests_properties(model_routing model_routing_missing PROPERTIES
+    WORKING_DIRECTORY "$<TARGET_FILE_DIR:test_model_routing>")
 
 add_library(test-ik-plugin SHARED tests/test_backend_factory_plugin.cpp)
 target_compile_definitions(test-ik-plugin PRIVATE KEV_BACKEND_BUILD)
@@ -493,9 +565,7 @@ if (MSVC)
     target_compile_options(b1_multi_seq_probe PRIVATE /utf-8)
 endif()
 
-set_target_properties(kev-backend-cpu PROPERTIES
-    OUTPUT_NAME "kev-backend-cpu"
-    PREFIX "")
+set_target_properties(kev-backend-cpu PROPERTIES OUTPUT_NAME "kev-backend-cpu")
 
 # GPU (HIP) backend dll: ONLY compiled when KEV_BUILD_BACKEND_GPU=ON (needs the
 # ROCm hipcc/clang + NMake toolchain). This is the sole module containing HIP /
@@ -512,9 +582,7 @@ if (KEV_BUILD_BACKEND_GPU)
     if (MSVC)
         target_compile_options(kev-backend-gpu PRIVATE /utf-8)
     endif()
-    set_target_properties(kev-backend-gpu PROPERTIES
-        OUTPUT_NAME "kev-backend-gpu"
-        PREFIX "")
+    set_target_properties(kev-backend-gpu PROPERTIES OUTPUT_NAME "kev-backend-gpu")
 endif()
 
 # Vulkan backend dll: statically links the SAME llama copy built WITH GGML_VULKAN.
@@ -535,9 +603,7 @@ if (KEV_BUILD_BACKEND_VULKAN)
     if (MSVC)
         target_compile_options(kev-backend-vulkan PRIVATE /utf-8)
     endif()
-    set_target_properties(kev-backend-vulkan PROPERTIES
-        OUTPUT_NAME "kev-backend-vulkan"
-        PREFIX "")
+    set_target_properties(kev-backend-vulkan PROPERTIES OUTPUT_NAME "kev-backend-vulkan")
 endif()
 
 # CUDA backend dll: statically links the SAME llama copy built WITH GGML_CUDA.
@@ -557,7 +623,5 @@ if (KEV_BUILD_BACKEND_CUDA)
     if (MSVC)
         target_compile_options(kev-backend-cuda PRIVATE /utf-8)
     endif()
-    set_target_properties(kev-backend-cuda PROPERTIES
-        OUTPUT_NAME "kev-backend-cuda"
-        PREFIX "")
+    set_target_properties(kev-backend-cuda PROPERTIES OUTPUT_NAME "kev-backend-cuda")
 endif()

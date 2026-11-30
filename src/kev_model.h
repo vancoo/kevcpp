@@ -65,6 +65,9 @@ struct KevModelOptions {
     uint64_t kv_budget_bytes = 0;
     bool kv_budget_auto = false; // backend derives the budget from the full split-aware model size
     bool enable_global_prefix_reuse = true; // Independent of question-local prefix reuse.
+    // CLI defaults are distinguishable from explicit user requests.
+    bool kv_budget_auto_default = false;
+    bool moe_offload_default = false;
 };
 
 class KevModel {

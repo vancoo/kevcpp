@@ -458,6 +458,14 @@ std::unique_ptr<Backend> BackendFactory_load(const std::string & name, std::stri
     // GPU / CUDA / Vulkan: loaded as a plugin dll (when KEV_BACKEND_USE_DLL) or
     // an in-process HIP backend when the build co-links GGML_HIP (single-llama
     // in-process, mirrors the CPU in-process path).
+    if (name == "sensenova-vulkan" || name == "sensenova-cuda" || name == "sensenova-cpu") {
+#ifdef KEV_BACKEND_USE_DLL
+        return load_plugin_dll("kev-backend-" + name, err);
+#else
+        set_err(err, "backend '" + name + "' requires a plugin-dll host build");
+        return nullptr;
+#endif
+    }
     if (name == "vulkan") {
 #ifdef KEV_BACKEND_USE_DLL
         // Vulkan uses its OWN dll (kev-backend-vulkan.dll, GGML_VULKAN build),
@@ -498,7 +506,7 @@ std::unique_ptr<Backend> BackendFactory_load(const std::string & name, std::stri
 #endif
     }
 
-    set_err(err, "unknown backend: '" + name + "' (expected 'cpu', 'ik', 'vulkan', 'cuda', or 'gpu' as extension point)");
+    set_err(err, "unknown backend: '" + name + "' (expected 'cpu', 'ik', 'vulkan', 'cuda', or 'gpu')");
     return nullptr;
 }
 

@@ -90,6 +90,7 @@ int main(int argc, char ** argv) {
     int gpu_layers = 0;
     bool gpu_layers_set = false;    // 是否显式指定 --gpu-layers
     std::string moe_mode = "ram";   // 默认省显存: 专家留内存, 其余按 --gpu-layers
+    bool moe_mode_set = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -113,8 +114,16 @@ int main(int argc, char ** argv) {
         else if (a == "--n-batch") n_batch = std::atoi(next().c_str());
         else if (a == "--n-ubatch") n_ubatch = std::atoi(next().c_str());
         else if (a == "--backend") backend = next();
-        else if (a == "--gpu-layers") { gpu_layers = std::atoi(next().c_str()); gpu_layers_set = true; }
-        else if (a == "--moe-mode") moe_mode = next();
+        else if (a == "--gpu-layers") {
+            const std::string value = next();
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), gpu_layers);
+            if (value.empty() || parsed.ec != std::errc() || parsed.ptr != value.data() + value.size()) {
+                std::fprintf(stderr, "--gpu-layers requires an integer\n");
+                return 2;
+            }
+            gpu_layers_set = true;
+        }
+        else if (a == "--moe-mode") { moe_mode = next(); moe_mode_set = true; }
         else if (a == "--quiet") quiet = true;
         else if (a == "--help" || a == "-h") {
             std::fprintf(stderr,
@@ -128,13 +137,16 @@ int main(int argc, char ** argv) {
                "  --kv-budget-bytes N context buffer budget in bytes (default: model file size / 4,\n"
                "                       derived by the backend from the complete split-aware GGUF set);\n"
                "                       selects up to the llama-aligned --ctx capacity\n"
+               "                       SenseNova models default to no budget; an explicit budget\n"
+               "                       checks the fixed context after allocation, without resizing it\n"
               "  --n-batch N         llama n_batch (single llama_decode logical max, default 512)\n"
               "  --n-ubatch N        llama n_ubatch (actual prefill block, default 256; must be <= n_batch)\n"
-              "  --backend <name>    inference backend: cpu (default), ik, vulkan, cuda, or gpu.\n"
+              "  --backend <name>    cpu (default), vulkan, cuda, gpu, or ik; model adaptation is automatic.\n"
               "                       ik requires kev-backend-ik.dll / libkev-backend-ik.so.\n"
               "  --gpu-layers N      layers offloaded to GPU (neg=all, 0=none; default: neg for gpu backends).\n"
-              "  --moe-mode <mode>   MoE expert placement: 'ram' (default, experts stay in host RAM to save\n"
-              "                       VRAM, loaded on demand) or 'vram' (experts fully in VRAM). MoE only.\n"
+               "  --moe-mode <mode>   MoE expert placement: 'ram' (default, experts stay in host RAM to save\n"
+               "                       VRAM, loaded on demand) or 'vram' (experts fully in VRAM). MoE only.\n"
+               "                       SenseNova models support only 'vram' (their default).\n"
               "  --quiet             suppress per-request log lines\n");
             return 0;
         }
@@ -142,6 +154,14 @@ int main(int argc, char ** argv) {
     }
     if (model_path.empty()) {
         std::fprintf(stderr, "usage: main_server --model model.gguf [options]\n");
+        return 2;
+    }
+    if (moe_mode != "ram" && moe_mode != "vram") {
+        std::fprintf(stderr, "--moe-mode must be 'ram' or 'vram'\n");
+        return 2;
+    }
+    if ((backend == "cpu" || backend == "ik") && gpu_layers_set && gpu_layers != 0) {
+        std::fprintf(stderr, "--gpu-layers must be 0 for CPU backends\n");
         return 2;
     }
 
@@ -179,6 +199,7 @@ int main(int argc, char ** argv) {
         // (split-aware) GGUF file set; the host stays llama-free and must not
         // guess from a single file's size.
         opt.kv_budget_auto = true;
+        opt.kv_budget_auto_default = true;
     }
     opt.enable_global_prefix_reuse = prefix_reuse;
     // MoE 专家 offload / GPU 层数:
@@ -193,6 +214,7 @@ int main(int argc, char ** argv) {
         opt.n_gpu_layers = gpu_layers_set ? gpu_layers : -1;
     }
     opt.moe_offload  = (moe_mode == "ram") ? 1 : 0;
+    opt.moe_offload_default = !moe_mode_set;
     kev::KevModel model;
     std::string err;
     if (!model.init(opt, &err)) { std::fprintf(stderr, "kevcpp error: init failed: %s\n", err.c_str()); return 1; }
