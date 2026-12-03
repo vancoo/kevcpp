@@ -1322,7 +1322,7 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     int ib = 0;
     float sumf = 0;
 
-#if defined(__AVX2__) && defined(GGML_AVX512)
+#if defined(__AVX2__) && defined(GGML_AVX512) && !defined(KEV_DISABLE_Q8_AVX_VNNI)
     // ---- KEV perf-gemv: 给 ggml_vec_dot_q8_0_q8_0 增加 AVX-VNNI 宽展开快路径 (前向 Q8_0 GEMV 热路径) ----
     // 门: __AVX2__ 由 ggml-cpu 全局 /arch:AVX512 提供; GGML_AVX512 由 CMake 全局定义。
     // 本 CPU (Zen5) 支持 AVX-VNNI (_mm256_dpbusd_avx_epi32 = vpdpbusd, 256-bit), 但 avxvnniint8=0,

@@ -1,15 +1,18 @@
 #include "kev_backend.h"
+#include "kev_server_backend.h"
 #include "kev_chat_data.h"
 #include "llama.h"
 #include "llama-ext.h"
 #ifdef KEV_SENSENOVA_CUDA
 #include "ggml-cuda.h"
+#include "kev_cuda_probe.h"
 #elif !defined(KEV_SENSENOVA_CPU)
 #include "ggml-vulkan.h"
 #include <vulkan/vulkan.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +70,78 @@ int create(kev_backend_t ** out) {
 }
 void destroy(kev_backend_t * b) { delete as_backend(b); }
 
+#ifndef KEV_SENSENOVA_CPU
+int check_device(ggml_backend_dev_t & device, char * err, size_t cap) {
+    try {
+#ifdef KEV_SENSENOVA_CUDA
+        if (std::getenv("GGML_BACKEND_DISABLE_GPU")) { error(err, cap, "CUDA disabled"); return KEV_PROBE_UNAVAILABLE; }
+        if (std::getenv("GGML_CUDA_DEVICES")) { error(err, cap, "GGML_CUDA_DEVICES is unsupported by this adapter"); return KEV_PROBE_ERROR; }
+        const int enumeration = kev_cuda_enumerate(err, cap);
+        if (enumeration != KEV_PROBE_READY) return enumeration;
+        static std::once_flag once;
+        std::call_once(once, [] { llama_backend_init(); });
+        ggml_backend_reg_t reg = ggml_backend_cuda_reg();
+        if (!reg || ggml_backend_reg_dev_count(reg) == 0) { error(err, cap, "CUDA registry initialization failed"); return KEV_PROBE_ERROR; }
+        if (reg) for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+            auto candidate = ggml_backend_reg_dev_get(reg, i);
+            if (candidate && (ggml_backend_dev_type(candidate) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                              ggml_backend_dev_type(candidate) == GGML_BACKEND_DEVICE_TYPE_IGPU)) { device = candidate; break; }
+        }
+        if (!device) { error(err, cap, "CUDA registry has no GPU device"); return KEV_PROBE_ERROR; }
+        ggml_backend_t probe = ggml_backend_dev_init(device, nullptr);
+        if (!probe) { error(err, cap, "CUDA GPU initialization failed"); return KEV_PROBE_ERROR; }
+        const bool is_cuda = ggml_backend_is_cuda(probe);
+        ggml_backend_buffer_t buffer = is_cuda ? ggml_backend_alloc_buffer(probe, 256) : nullptr;
+        const bool allocated = buffer != nullptr;
+        if (buffer) ggml_backend_buffer_free(buffer);
+        ggml_backend_free(probe);
+        if (!is_cuda || !allocated) { error(err, cap, "CUDA GPU initialization failed"); return KEV_PROBE_ERROR; }
+#else
+        // Upstream labels explicitly selected software Vulkan devices as GPUs.
+        // Do not allow that override to bypass physical GPU selection.
+        if (std::getenv("GGML_DISABLE_VULKAN") || std::getenv("GGML_BACKEND_DISABLE_GPU")) { error(err, cap, "Vulkan disabled"); return KEV_PROBE_UNAVAILABLE; }
+        if (std::getenv("GGML_VK_VISIBLE_DEVICES")) { error(err, cap, "GGML_VK_VISIBLE_DEVICES is unsupported by this adapter"); return KEV_PROBE_ERROR; }
+        VkApplicationInfo app{}; app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO; app.apiVersion = VK_API_VERSION_1_0;
+        VkInstanceCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ci.pApplicationInfo = &app;
+        VkInstance vk_instance = VK_NULL_HANDLE;
+        if (vkCreateInstance(&ci, nullptr, &vk_instance) != VK_SUCCESS) { error(err, cap, "cannot create Vulkan instance"); return KEV_PROBE_ERROR; }
+        struct VkGuard { VkInstance instance; ~VkGuard() { vkDestroyInstance(instance, nullptr); } } vk_guard{vk_instance};
+        uint32_t physical_count = 0;
+        if (vkEnumeratePhysicalDevices(vk_instance, &physical_count, nullptr) != VK_SUCCESS) { error(err, cap, "cannot enumerate Vulkan physical devices"); return KEV_PROBE_ERROR; }
+        if (!physical_count) { error(err, cap, "no Vulkan physical devices"); return KEV_PROBE_UNAVAILABLE; }
+        std::vector<VkPhysicalDevice> physical(physical_count);
+        if (vkEnumeratePhysicalDevices(vk_instance, &physical_count, physical.data()) != VK_SUCCESS) { error(err, cap, "cannot enumerate Vulkan physical devices"); return KEV_PROBE_ERROR; }
+
+        static std::atomic<bool> registry_failed{false};
+        if (registry_failed.load()) { error(err, cap, "Vulkan registry initialization failed"); return KEV_PROBE_ERROR; }
+        ggml_backend_reg_t reg = ggml_backend_vk_reg();
+        if (!reg) { registry_failed.store(true); error(err, cap, "Vulkan registry initialization failed"); return KEV_PROBE_ERROR; }
+        static std::once_flag once;
+        std::call_once(once, [] { llama_backend_init(); });
+        if (reg) for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+            auto candidate = ggml_backend_reg_dev_get(reg, i);
+            const char * description = ggml_backend_dev_description(candidate);
+            int gpu_matches = 0, other_matches = 0;
+            for (uint32_t j = 0; description && j < physical_count; ++j) {
+                VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(physical[j], &props);
+                if (std::strcmp(description, props.deviceName)) continue;
+                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ++gpu_matches;
+                else ++other_matches;
+            }
+            if (gpu_matches && !other_matches) { device = candidate; break; }
+        }
+        if (!device) { error(err, cap, "no Vulkan GPU device available"); return KEV_PROBE_UNAVAILABLE; }
+        ggml_backend_t probe = ggml_backend_dev_init(device, nullptr);
+        if (!probe) { error(err, cap, "Vulkan GPU initialization failed"); return KEV_PROBE_ERROR; }
+        const bool is_vulkan = ggml_backend_is_vk(probe);
+        ggml_backend_free(probe);
+        if (!is_vulkan) { error(err, cap, "selected device is not Vulkan"); return KEV_PROBE_ERROR; }
+#endif
+        return KEV_PROBE_READY;
+    } catch (...) { error(err, cap, "GPU initialization exception"); return KEV_PROBE_ERROR; }
+}
+#endif
+
 int init(kev_backend_t * handle, const kev_backend_params * p, char * err, size_t cap) {
     Backend * b = as_backend(handle);
     try {
@@ -83,59 +158,8 @@ int init(kev_backend_t * handle, const kev_backend_params * p, char * err, size_
         if (p->struct_size >= offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) && p->n_gpu_layers != 0) { error(err, cap, "CPU backend requires zero n_gpu_layers"); return 1; }
 #else
         if (p->struct_size < offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) || p->n_gpu_layers == 0) { error(err, cap, "GPU backend requires nonzero n_gpu_layers"); return 1; }
-#endif
-#ifdef KEV_SENSENOVA_CUDA
-        if (std::getenv("GGML_CUDA_DEVICES")) { error(err, cap, "GGML_CUDA_DEVICES is unsupported by this adapter"); return 1; }
-        static std::once_flag once;
-        std::call_once(once, [] { llama_backend_init(); });
-        ggml_backend_reg_t reg = ggml_backend_cuda_reg();
         ggml_backend_dev_t device = nullptr;
-        if (reg) for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
-            auto candidate = ggml_backend_reg_dev_get(reg, i);
-            if (candidate && ggml_backend_dev_type(candidate) == GGML_BACKEND_DEVICE_TYPE_GPU) { device = candidate; break; }
-        }
-        if (!device) { error(err, cap, "no CUDA GPU device available"); return 1; }
-        ggml_backend_t probe = ggml_backend_dev_init(device, nullptr);
-        if (!probe) { error(err, cap, "CUDA GPU initialization failed"); return 1; }
-        const bool is_cuda = ggml_backend_is_cuda(probe);
-        ggml_backend_free(probe);
-        if (!is_cuda) { error(err, cap, "selected device is not CUDA"); return 1; }
-#elif !defined(KEV_SENSENOVA_CPU)
-        // Upstream labels explicitly selected software Vulkan devices as GPUs.
-        // Do not allow that override to bypass physical GPU selection.
-        if (std::getenv("GGML_VK_VISIBLE_DEVICES")) { error(err, cap, "GGML_VK_VISIBLE_DEVICES is unsupported by this adapter"); return 1; }
-        VkApplicationInfo app{}; app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO; app.apiVersion = VK_API_VERSION_1_0;
-        VkInstanceCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ci.pApplicationInfo = &app;
-        VkInstance vk_instance = VK_NULL_HANDLE;
-        if (vkCreateInstance(&ci, nullptr, &vk_instance) != VK_SUCCESS) { error(err, cap, "cannot create Vulkan instance"); return 1; }
-        struct VkGuard { VkInstance instance; ~VkGuard() { vkDestroyInstance(instance, nullptr); } } vk_guard{vk_instance};
-        uint32_t physical_count = 0;
-        if (vkEnumeratePhysicalDevices(vk_instance, &physical_count, nullptr) != VK_SUCCESS || !physical_count) { error(err, cap, "no Vulkan physical devices"); return 1; }
-        std::vector<VkPhysicalDevice> physical(physical_count);
-        if (vkEnumeratePhysicalDevices(vk_instance, &physical_count, physical.data()) != VK_SUCCESS) { error(err, cap, "cannot enumerate Vulkan physical devices"); return 1; }
-
-        static std::once_flag once;
-        std::call_once(once, [] { llama_backend_init(); });
-        ggml_backend_reg_t reg = ggml_backend_vk_reg();
-        ggml_backend_dev_t device = nullptr;
-        if (reg) for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
-            auto candidate = ggml_backend_reg_dev_get(reg, i);
-            const char * description = ggml_backend_dev_description(candidate);
-            int gpu_matches = 0, other_matches = 0;
-            for (uint32_t j = 0; description && j < physical_count; ++j) {
-                VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(physical[j], &props);
-                if (std::strcmp(description, props.deviceName)) continue;
-                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ++gpu_matches;
-                else ++other_matches;
-            }
-            if (gpu_matches && !other_matches) { device = candidate; break; }
-        }
-        if (!device) { error(err, cap, "no Vulkan GPU device available"); return 1; }
-        ggml_backend_t probe = ggml_backend_dev_init(device, nullptr);
-        if (!probe) { error(err, cap, "Vulkan GPU initialization failed"); return 1; }
-        const bool is_vulkan = ggml_backend_is_vk(probe);
-        ggml_backend_free(probe);
-        if (!is_vulkan) { error(err, cap, "selected device is not Vulkan"); return 1; }
+        if (check_device(device, err, cap) != KEV_PROBE_READY) return 1;
 #endif
 
 #ifdef KEV_SENSENOVA_CPU
@@ -319,6 +343,12 @@ int32_t special_id(kev_backend_t * h, const char * text) {
 } // namespace
 
 extern "C" {
+#ifndef KEV_SENSENOVA_CPU
+KEV_BACKEND_API int kev_backend_probe_v1(void) {
+    ggml_backend_dev_t device = nullptr;
+    return check_device(device, nullptr, 0);
+}
+#endif
 KEV_BACKEND_API kev_backend_meta kev_backend_get_meta() {
 #ifdef KEV_SENSENOVA_CUDA
     const char * name = "sensenova-cuda";

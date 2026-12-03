@@ -200,6 +200,69 @@ if (KEV_BUILD_BACKEND_CUDA)
 endif()
 
 enable_testing()
+add_executable(test_server_backend_selection tests/test_server_backend_selection.cpp)
+target_compile_features(test_server_backend_selection PRIVATE cxx_std_17)
+target_link_libraries(test_server_backend_selection PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME server_backend_selection COMMAND test_server_backend_selection)
+add_executable(test_cuda_probe tests/test_cuda_probe.cpp)
+target_include_directories(test_cuda_probe PRIVATE tests/cuda_stub)
+target_compile_features(test_cuda_probe PRIVATE cxx_std_17)
+add_test(NAME cuda_probe_enumeration COMMAND test_cuda_probe)
+foreach(_case valid missing badabi smallops)
+    add_library(test-probe-${_case} SHARED tests/test_probe_plugin.cpp)
+    target_compile_definitions(test-probe-${_case} PRIVATE KEV_BACKEND_BUILD
+        KEV_TEST_MISSING_DESTROY=$<STREQUAL:${_case},missing>
+        KEV_TEST_BAD_ABI=$<STREQUAL:${_case},badabi>
+        KEV_TEST_SMALL_OPS=$<STREQUAL:${_case},smallops>)
+    set_target_properties(test-probe-${_case} PROPERTIES OUTPUT_NAME "kev-backend-probe-${_case}"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/plugins"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/plugins")
+    add_dependencies(test_server_backend_selection test-probe-${_case})
+endforeach()
+add_executable(test_gpu_plugin_probe tests/test_gpu_plugin_probe.cpp)
+target_compile_features(test_gpu_plugin_probe PRIVATE cxx_std_17)
+target_link_libraries(test_gpu_plugin_probe PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME cpu_plugin_rejects_positive_gpu_layers COMMAND test_gpu_plugin_probe
+    $<TARGET_FILE:kev-backend-cpu> cpu-positive)
+add_test(NAME cpu_plugin_rejects_negative_gpu_layers COMMAND test_gpu_plugin_probe
+    $<TARGET_FILE:kev-backend-cpu> cpu-negative)
+if (MSVC)
+    target_compile_options(test_gpu_plugin_probe PRIVATE /utf-8)
+endif()
+if (KEV_BUILD_BACKEND_VULKAN)
+    add_library(test-cpu-scheduler-plugin SHARED src/kev_backend_cpu.cpp)
+    target_link_libraries(test-cpu-scheduler-plugin PRIVATE llama)
+    target_compile_definitions(test-cpu-scheduler-plugin PRIVATE KEV_BACKEND_BUILD KEV_BACKEND_BUILD_SHARED KEV_CPU_SCHED_DIAGNOSTIC)
+    target_include_directories(test-cpu-scheduler-plugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor)
+    target_compile_features(test-cpu-scheduler-plugin PRIVATE cxx_std_17)
+    if (MSVC)
+        target_compile_options(test-cpu-scheduler-plugin PRIVATE /utf-8)
+    endif()
+    add_executable(test_vulkan_registry tests/test_vulkan_registry.cpp)
+    target_compile_features(test_vulkan_registry PRIVATE cxx_std_17)
+    target_link_libraries(test_vulkan_registry PRIVATE ggml ${CMAKE_DL_LIBS})
+    add_test(NAME vulkan_registry_runtime_cpu_protection COMMAND ${CMAKE_COMMAND} -E env
+        --unset=GGML_DISABLE_VULKAN --unset=GGML_BACKEND_DISABLE_GPU
+        $<TARGET_FILE:test_vulkan_registry>)
+    add_test(NAME vulkan_plugin_rejects_zero_gpu_layers COMMAND test_gpu_plugin_probe
+        $<TARGET_FILE:kev-backend-vulkan> "requires nonzero n_gpu_layers")
+    add_test(NAME vulkan_plugin_rejects_disabled_gpu COMMAND ${CMAKE_COMMAND} -E env
+        "GGML_DISABLE_VULKAN=1" $<TARGET_FILE:test_gpu_plugin_probe>
+        $<TARGET_FILE:kev-backend-vulkan> "disabled by GGML_DISABLE_VULKAN")
+    add_test(NAME vulkan_probe_rejects_registry_failure COMMAND ${CMAKE_COMMAND} -E env
+        --unset=GGML_DISABLE_VULKAN --unset=GGML_BACKEND_DISABLE_GPU --unset=GGML_VK_VISIBLE_DEVICES "GGML_VK_PERF_LOGGER_FREQUENCY=invalid"
+        $<TARGET_FILE:test_gpu_plugin_probe> $<TARGET_FILE:kev-backend-vulkan> "probe:2")
+    add_test(NAME vulkan_probe_no_selected_device COMMAND ${CMAKE_COMMAND} -E env
+        --unset=GGML_DISABLE_VULKAN --unset=GGML_BACKEND_DISABLE_GPU --unset=GGML_VK_PERF_LOGGER_FREQUENCY "GGML_VK_VISIBLE_DEVICES= "
+        $<TARGET_FILE:test_gpu_plugin_probe> $<TARGET_FILE:kev-backend-vulkan> "probe:1")
+endif()
+if (KEV_BUILD_BACKEND_CUDA)
+    add_test(NAME cuda_plugin_rejects_zero_gpu_layers COMMAND test_gpu_plugin_probe
+        $<TARGET_FILE:kev-backend-cuda> "requires nonzero n_gpu_layers")
+    add_test(NAME cuda_plugin_rejects_disabled_gpu COMMAND ${CMAKE_COMMAND} -E env
+        "GGML_BACKEND_DISABLE_GPU=1" $<TARGET_FILE:test_gpu_plugin_probe>
+        $<TARGET_FILE:kev-backend-cuda> "disabled by GGML_BACKEND_DISABLE_GPU")
+endif()
 add_executable(test_kv_budget tests/test_kv_budget.cpp)
 target_include_directories(test_kv_budget PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/include
@@ -236,7 +299,14 @@ add_test(NAME gguf_arch COMMAND test_gguf_arch)
 # pull in common/tools/examples/tests (those are OFF by default when not
 # standalone). We never modify E:\van\projects\llama.cpp upstream.
 #
-set(GGML_NATIVE ON CACHE BOOL "ggml: enable CPU runtime detection (best on target machine)" FORCE)
+# Default to an explicit portable AVX2/FMA/F16C baseline instead of
+# -march=native: GCC 13 on Zen 5 can emit AVX-512 code from -march=native
+# that yields NaN logits on long prompts. Non-FORCE so users can override
+# with -DGGML_NATIVE=ON (or any individual ISA option).
+set(GGML_NATIVE OFF CACHE BOOL "ggml: build with -march=native (may emit AVX-512 on GCC/Zen; known NaN risk)")
+set(GGML_AVX2 ON CACHE BOOL "ggml: enable AVX2")
+set(GGML_FMA ON CACHE BOOL "ggml: enable FMA")
+set(GGML_F16C ON CACHE BOOL "ggml: enable F16C")
 set(LLAMA_CURL OFF CACHE BOOL "llama: use curl" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "llama: use openssl" FORCE)
 # Conservative CPU baseline: disable the experimental runtime weight repack and the
@@ -246,6 +316,18 @@ set(GGML_CPU_REPACK OFF CACHE BOOL "ggml: runtime weight conversion Q4_0->Q4_X_X
 set(GGML_LLAMAFILE OFF CACHE BOOL "ggml: use LLAMAFILE sgemm" FORCE)
 
 add_subdirectory(third_party/llama.cpp)
+
+# Standalone CPU numerical diagnostic. It does not register or select a
+# backend in the server, and therefore cannot alter GPU discovery.
+if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+    add_executable(test_cpu_kat tests/test_cpu_kat.cpp)
+    target_link_libraries(test_cpu_kat PRIVATE ggml)
+    target_compile_features(test_cpu_kat PRIVATE cxx_std_17)
+    if (MSVC)
+        target_compile_options(test_cpu_kat PRIVATE /utf-8)
+    endif()
+    add_test(NAME cpu_kat COMMAND test_cpu_kat)
+endif()
 
 # Pinned llama.cpp common Jinja runtime. This target deliberately does not
 # link llama/ggml, preserving the plugin host's single-llama rule.
@@ -293,6 +375,12 @@ foreach(_plugin cpu vulkan cuda gpu ik sensenova-cpu sensenova-vulkan sensenova-
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/plugins"
         ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-model-routing/plugins")
 endforeach()
+add_dependencies(test_server_backend_selection test-routing-cpu)
+if (WIN32)
+    set_tests_properties(server_backend_selection PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:test-routing-cpu>")
+else()
+    set_tests_properties(server_backend_selection PROPERTIES ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:test-routing-cpu>")
+endif()
 foreach(_plugin cpu vulkan cuda)
     add_library(test-routing-missing-${_plugin} SHARED tests/test_model_routing_plugin.cpp)
     target_compile_definitions(test-routing-missing-${_plugin} PRIVATE KEV_BACKEND_BUILD KEV_ROUTING_PLUGIN_NAME="${_plugin}")
@@ -351,6 +439,33 @@ if (MSVC)
     target_compile_options(test_backend_factory PRIVATE /utf-8)
 endif()
 add_dependencies(test_backend_factory test-ik-plugin)
+foreach(_location local search)
+    add_library(test-plugin-path-${_location} SHARED tests/test_plugin_path_plugin.cpp)
+    target_compile_definitions(test-plugin-path-${_location} PRIVATE KEV_BACKEND_BUILD
+        KEV_TEST_PLUGIN_NAME="${_location}" KEV_TEST_PROBE_RESULT=$<STREQUAL:${_location},search>)
+    target_compile_features(test-plugin-path-${_location} PRIVATE cxx_std_17)
+    if (MSVC)
+        target_compile_options(test-plugin-path-${_location} PRIVATE /utf-8)
+    endif()
+    set_target_properties(test-plugin-path-${_location} PROPERTIES OUTPUT_NAME "kev-backend-ik"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-plugin-path-build/${_location}"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-plugin-path-build/${_location}"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test-plugin-path-build/${_location}")
+endforeach()
+add_executable(test_plugin_paths tests/test_plugin_paths.cpp src/kev_backend_factory.cpp)
+target_compile_definitions(test_plugin_paths PRIVATE KEV_BACKEND_USE_DLL)
+target_compile_features(test_plugin_paths PRIVATE cxx_std_17)
+target_link_libraries(test_plugin_paths PRIVATE ${CMAKE_DL_LIBS})
+if (MSVC)
+    target_compile_options(test_plugin_paths PRIVATE /utf-8)
+endif()
+add_dependencies(test_plugin_paths test-plugin-path-local test-plugin-path-search)
+add_test(NAME plugin_paths COMMAND ${CMAKE_COMMAND}
+    "-DTEST_DIR=${CMAKE_BINARY_DIR}/test-plugin-path-run"
+    "-DTEST_EXE=$<TARGET_FILE:test_plugin_paths>"
+    "-DLOCAL_PLUGIN=$<TARGET_FILE:test-plugin-path-local>"
+    "-DSEARCH_PLUGIN=$<TARGET_FILE:test-plugin-path-search>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_plugin_paths.cmake")
 if (WIN32)
     add_test(NAME backend_factory_dispatch COMMAND ${CMAKE_COMMAND} -E env
         "PATH=$<TARGET_FILE_DIR:test-ik-plugin>\;$ENV{PATH}" $<TARGET_FILE:test_backend_factory>)
@@ -396,7 +511,7 @@ add_executable(main_server
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor/cpp-httplib/httplib.cpp
 )
 # No target_link_libraries(main_server llama): llama is not linked here.
-target_link_libraries(main_server PRIVATE kev-jinja)
+target_link_libraries(main_server PRIVATE kev-jinja ${CMAKE_DL_LIBS})
 target_include_directories(main_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama-jinja)
 target_compile_definitions(main_server PRIVATE KEV_BACKEND_USE_DLL)
 target_include_directories(main_server PRIVATE
@@ -612,10 +727,11 @@ endif()
 # CUDA backend (ggml-cuda, compiled by nvcc + MSVC host). Default build dir stays
 # clean (option OFF).
 if (KEV_BUILD_BACKEND_CUDA)
+    find_package(CUDAToolkit REQUIRED)
     add_library(kev-backend-cuda SHARED
         src/kev_backend_cuda.cpp
     )
-    target_link_libraries(kev-backend-cuda PRIVATE llama ggml-cuda)
+    target_link_libraries(kev-backend-cuda PRIVATE llama ggml-cuda CUDA::cudart)
     target_compile_definitions(kev-backend-cuda PRIVATE KEV_BACKEND_BUILD KEV_BACKEND_BUILD_SHARED)
     target_include_directories(kev-backend-cuda PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor)

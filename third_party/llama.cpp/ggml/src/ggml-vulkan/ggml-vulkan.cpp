@@ -332,6 +332,7 @@ bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1
     return ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(src1) && ggml_is_contiguous_rows(dst);
 }
 static bool vk_instance_initialized = false;
+static bool vk_instance_failed = false;
 
 vk_instance_t vk_instance;
 
@@ -15205,6 +15206,14 @@ static vk::PhysicalDeviceType ggml_backend_vk_get_device_type(int device_idx) {
     return props.properties.deviceType;
 }
 
+bool ggml_backend_vk_is_physical_gpu(size_t dev_num) {
+    if (dev_num >= vk_instance.device_indices.size()) {
+        return false;
+    }
+    const auto type = ggml_backend_vk_get_device_type((int) dev_num);
+    return type == vk::PhysicalDeviceType::eDiscreteGpu || type == vk::PhysicalDeviceType::eIntegratedGpu;
+}
+
 static std::string ggml_backend_vk_get_device_pci_id(int device_idx) {
     GGML_ASSERT(device_idx >= 0 && device_idx < (int) vk_instance.device_indices.size());
 
@@ -16142,16 +16151,22 @@ ggml_backend_reg_t ggml_backend_vk_reg() {
         /* .iface       = */ ggml_backend_vk_reg_i,
         /* .context     = */ nullptr,
     };
+    if (vk_instance_failed) {
+        return nullptr;
+    }
     try {
         ggml_vk_instance_init();
         return &reg;
     } catch (const vk::SystemError& e) {
+        vk_instance_failed = true;
         VK_LOG_DEBUG("ggml_backend_vk_reg() -> Error: System error: " << e.what());
         return nullptr;
     } catch (const std::exception &e) {
+        vk_instance_failed = true;
         VK_LOG_DEBUG("ggml_backend_vk_reg() -> Error: " << e.what());
         return nullptr;
     } catch (...) {
+        vk_instance_failed = true;
         VK_LOG_DEBUG("ggml_backend_vk_reg() -> Error: unknown exception during Vulkan init");
         return nullptr;
     }

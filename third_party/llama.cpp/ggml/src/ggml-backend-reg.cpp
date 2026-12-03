@@ -139,10 +139,10 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_VULKAN
     // Add runtime disable check
-    if (getenv("GGML_DISABLE_VULKAN") == nullptr) {
+    if (getenv("GGML_DISABLE_VULKAN") == nullptr && getenv("GGML_BACKEND_DISABLE_GPU") == nullptr) {
         register_backend(ggml_backend_vk_reg());
     } else {
-        GGML_LOG_DEBUG("Vulkan backend disabled by GGML_DISABLE_VULKAN environment variable\n");
+        GGML_LOG_DEBUG("Vulkan backend disabled by environment variable\n");
     }
 #endif
 #ifdef GGML_USE_WEBGPU

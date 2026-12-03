@@ -1,6 +1,7 @@
 // kev_backend_factory.cpp — Backend RAII wrapper + plugin factory.
 #include "kev_backend_factory.h"
 #include "kev_chat_template.h"
+#include "kev_plugin_loader.h"
 
 #include <cstdio>
 #include <cstring>
@@ -317,7 +318,6 @@ static bool load_symbol(PluginHandle & h, const char * name, void ** fn) {
     return *fn != nullptr;
 }
 static void unload_plugin(PluginHandle & h) { if (h.mod) { FreeLibrary(h.mod); h.mod = nullptr; } }
-static const char * dl_error() { return "GetProcAddress/LoadLibrary failed"; }
 #else
 struct PluginHandle { void * mod; };
 static bool load_symbol(PluginHandle & h, const char * name, void ** fn) {
@@ -325,10 +325,6 @@ static bool load_symbol(PluginHandle & h, const char * name, void ** fn) {
     return *fn != nullptr;
 }
 static void unload_plugin(PluginHandle & h) { if (h.mod) { dlclose(h.mod); h.mod = nullptr; } }
-static const char * dl_error() {
-    const char * error = dlerror();
-    return error ? error : "dlopen/dlsym failed";
-}
 #endif
 
 // Wrap a loaded set of factory symbols into a kev::Backend (plugin or in-process).
@@ -399,12 +395,12 @@ static std::unique_ptr<Backend> load_plugin_dll(const std::string & dll_base, st
     PluginHandle h{};
 #if defined(_WIN32)
     std::string name = dll_base + ".dll";
-    h.mod = LoadLibraryA(name.c_str());
 #else
     std::string name = "lib" + dll_base + ".so";
-    h.mod = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
-    if (!h.mod) { set_err(err, "failed to load backend plugin '" + dll_base + "': " + dl_error()); return nullptr; }
+    auto loaded = load_backend_plugin(name);
+    h.mod = loaded.module;
+    if (!h.mod) { set_err(err, "failed to load backend plugin '" + dll_base + "': " + loaded.error); return nullptr; }
 
     void * meta_f = nullptr, * ops_f = nullptr, * create_f = nullptr, * destroy_f = nullptr;
     if (!load_symbol(h, "kev_backend_get_meta", &meta_f) ||

@@ -15,6 +15,8 @@ GGML_BACKEND_API ggml_backend_t ggml_backend_vk_init(size_t dev_num);
 
 GGML_BACKEND_API bool ggml_backend_is_vk(ggml_backend_t backend);
 GGML_BACKEND_API int  ggml_backend_vk_get_device_count(void);
+// True only for an actual discrete or integrated Vulkan GPU, not software devices.
+GGML_BACKEND_API bool ggml_backend_vk_is_physical_gpu(size_t dev_num);
 GGML_BACKEND_API void ggml_backend_vk_get_device_description(int device, char * description, size_t description_size);
 GGML_BACKEND_API void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total);
 

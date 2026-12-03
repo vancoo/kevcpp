@@ -49,6 +49,9 @@ struct KevCpuBackend {
     int32_t               n_embd = 0;
     int32_t               n_seq_max = 0;
     bool                  ok = false;
+#ifndef KEV_BITNET_CPU
+    ggml_backend_dev_t    devices[1] = { nullptr };
+#endif
     // MoE expert offload: tensor_buft_overrides 的生命期必须覆盖 model 生命周期。
     std::vector<llama_model_tensor_buft_override> moe_overrides_;
 };
@@ -105,9 +108,14 @@ bool validate_bitnet_model(const char * path, std::string & error) {
 // the host is llama-free).
 static void kev_cpu_log_filter(enum ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
+#ifdef KEV_CPU_SCHED_DIAGNOSTIC
+    (void) level;
+    std::fputs(text, stderr);
+#else
     if (level >= GGML_LOG_LEVEL_ERROR) {
         std::fputs(text, stderr);
     }
+#endif
 }
 
 // ---- lifecycle ----
@@ -136,11 +144,11 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     if (!p) { write_err(err, err_cap, "backend params required"); return 1; }
     if (p->struct_size < offsetof(kev_backend_params, lm_head) + sizeof(p->lm_head)) { write_err(err, err_cap, "backend params struct too small"); return 1; }
     if (!p->model_path) { write_err(err, err_cap, "model_path required"); return 1; }
+    if (p->struct_size >= offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) && p->n_gpu_layers != 0) {
+        write_err(err, err_cap, "CPU backend does not support GPU offload"); return 1;
+    }
 #ifdef KEV_BITNET_CPU
     if (!p->lm_head) { write_err(err, err_cap, "BitNet fork cannot disable the LM head"); return 1; }
-    if (p->struct_size >= offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) && p->n_gpu_layers != 0) {
-        write_err(err, err_cap, "BitNet CPU backend does not support GPU offload"); return 1;
-    }
 #endif
 
     llama_backend_init();
@@ -159,7 +167,10 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     llama_model_params mparams = llama_model_default_params();
     const int n_gpu_layers = p->struct_size >= offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) ? p->n_gpu_layers : 0;
     const int moe_offload = p->struct_size >= offsetof(kev_backend_params, moe_offload) + sizeof(p->moe_offload) ? p->moe_offload : 0;
-    mparams.n_gpu_layers = n_gpu_layers;   // 默认 0 = 全 CPU(legacy); 负数 = 全 GPU
+#ifndef KEV_BITNET_CPU
+    mparams.devices = kb->devices;
+#endif
+    mparams.n_gpu_layers = n_gpu_layers;
     // MoE 专家 offload: moe_offload 且走 GPU 时, 把专家张量强制留 host RAM(省显存),
     // 其余按 n_gpu_layers 进设备。纯 CPU(n_gpu_layers=0)时为空, 行为与 legacy 完全一致。
     kb->moe_overrides_ = kev_backend_moe::build_moe_overrides(moe_offload, n_gpu_layers, p->model_path);
@@ -192,6 +203,10 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     cparams.pooling_type      = LLAMA_POOLING_TYPE_NONE;
     cparams.n_threads         = (int32_t) threads;
     cparams.n_threads_batch   = (int32_t) threads;
+#ifndef KEV_BITNET_CPU
+    cparams.offload_kqv        = false;
+    cparams.op_offload         = false;
+#endif
     std::string context_error;
     uint64_t budget_limit = 0;
     if (!kev_backend_model_size::resolve_budget(kb->model, p->model_path, p, budget_limit, context_error)) {

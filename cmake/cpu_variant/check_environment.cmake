@@ -1,0 +1,5 @@
+foreach(_var CL _CL_)
+    if (DEFINED ENV{${_var}} AND NOT "$ENV{${_var}}" STREQUAL "")
+        message(FATAL_ERROR "${_var} must be empty for CPU variant builds")
+    endif()
+endforeach()

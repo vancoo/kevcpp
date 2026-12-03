@@ -1,0 +1,38 @@
+file(MAKE_DIRECTORY "${TEST_DIR}/fallback" "${TEST_DIR}/missing-helper" "${TEST_DIR}/bad-kat" "${TEST_DIR}/bad-abi")
+foreach(dir fallback missing-helper bad-kat bad-abi)
+    configure_file("${DISPATCH}" "${TEST_DIR}/${dir}/kev-backend-cpu.dll" COPYONLY)
+    configure_file("${CANDIDATE}" "${TEST_DIR}/${dir}/kev-backend-cpu-x64.dll" COPYONLY)
+endforeach()
+configure_file("${HELPER}" "${TEST_DIR}/fallback/kev-cpu-variant-probe.exe" COPYONLY)
+configure_file("${HELPER}" "${TEST_DIR}/bad-kat/kev-cpu-variant-probe.exe" COPYONLY)
+configure_file("${HELPER}" "${TEST_DIR}/bad-abi/kev-cpu-variant-probe.exe" COPYONLY)
+configure_file("${BAD}" "${TEST_DIR}/bad-kat/kev-backend-cpu-x64.dll" COPYONLY)
+configure_file("${BAD_ABI}" "${TEST_DIR}/bad-abi/kev-backend-cpu-x64.dll" COPYONLY)
+# A loadable DLL with no KAT export must never be selected.
+configure_file("${DISPATCH}" "${TEST_DIR}/fallback/kev-backend-cpu-avx512.dll" COPYONLY)
+configure_file("${DISPATCH}" "${TEST_DIR}/fallback/kev-backend-cpu-avx2.dll" COPYONLY)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env KEV_CPU_VARIANT=auto "${TEST_EXE}"
+    "${TEST_DIR}/fallback/kev-backend-cpu.dll" pass RESULT_VARIABLE rc ERROR_VARIABLE log TIMEOUT 90)
+if (NOT rc STREQUAL "0" OR NOT log MATCHES "cpu variant x64 selected")
+    message(FATAL_ERROR "Fallback failed (${rc}): ${log}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env KEV_CPU_VARIANT=x64 "${TEST_EXE}"
+    "${TEST_DIR}/bad-kat/kev-backend-cpu.dll" fail RESULT_VARIABLE rc ERROR_VARIABLE log TIMEOUT 90)
+if (NOT rc STREQUAL "0" OR NOT log MATCHES "rejected by isolated KAT")
+    message(FATAL_ERROR "Failed KAT did not fail closed (${rc}): ${log}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env KEV_CPU_VARIANT=x64 "${TEST_EXE}"
+    "${TEST_DIR}/bad-abi/kev-backend-cpu.dll" fail RESULT_VARIABLE rc ERROR_VARIABLE log TIMEOUT 90)
+if (NOT rc STREQUAL "0" OR NOT log MATCHES "rejected by isolated KAT")
+    message(FATAL_ERROR "Bad ABI did not fail closed (${rc}): ${log}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env KEV_CPU_VARIANT=x64 "${TEST_EXE}"
+    "${TEST_DIR}/missing-helper/kev-backend-cpu.dll" fail RESULT_VARIABLE rc ERROR_VARIABLE log TIMEOUT 90)
+if (NOT rc STREQUAL "0" OR NOT log MATCHES "no compatible KAT-verified")
+    message(FATAL_ERROR "Missing helper did not fail closed (${rc}): ${log}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env KEV_CPU_VARIANT=bad "${TEST_EXE}"
+    "${TEST_DIR}/fallback/kev-backend-cpu.dll" fail RESULT_VARIABLE rc ERROR_VARIABLE log TIMEOUT 90)
+if (NOT rc STREQUAL "0" OR NOT log MATCHES "invalid KEV_CPU_VARIANT")
+    message(FATAL_ERROR "Invalid override did not fail closed (${rc}): ${log}")
+endif()

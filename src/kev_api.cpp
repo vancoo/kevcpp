@@ -17,6 +17,16 @@ namespace kev {
 static constexpr int MAX_LETTER_OPTIONS = 26;
 static constexpr int MAX_CHOICE_OPTIONS = 255;
 
+// 旧顺序 (Context -> Choice -> Question) 打分 prompt 为默认(已验收的 121/231 配置)。
+// KEV_PROMPT_LEGACY=0 显式选择 head-first 顺序(全局前缀复用实验路径, 231 题 97/231)。
+static bool prompt_legacy_default() {
+    static const bool legacy = [] {
+        const char * e = std::getenv("KEV_PROMPT_LEGACY");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    return legacy;
+}
+
 // TRACE: 仅当环境变量 KEV_TRACE=1 时打印逐环节耗时(性能拆解临时探针, 默认关闭, 不影响任何逻辑)。
 static bool env_trace_enabled() {
     return false;
@@ -130,7 +140,8 @@ bool parse_systemone(const json & body, ParsedSystemOne & out, std::string * err
         } else {
             return errf("unsupported question type: " + type);
         }
-        const int max_options = type == "choice" ? MAX_CHOICE_OPTIONS : MAX_LETTER_OPTIONS;
+        const int max_options = type == "choice" || (type == "score" && prompt_legacy_default())
+            ? MAX_CHOICE_OPTIONS : MAX_LETTER_OPTIONS;
         if ((int) opts.size() < 1 || (int) opts.size() > max_options)
             return errf(type + " '" + qid + "' needs 1.." + std::to_string(max_options) + " options");
         m.keys = question_keys(type, q.contains("criteria") ? q["criteria"] : json::object());
@@ -223,11 +234,10 @@ json systemone_json(KevModel & model, const nlohmann::ordered_json & body, doubl
         };
         const std::string state = content(body["state"]);
         ps.rec.binary_context = "Context:\n" + state;
-        // KEV_PROMPT_LEGACY=1: 旧顺序 (Context -> Choice -> Question) 对照开关。
-        static const bool legacy_prompt = [] {
-            const char * e = std::getenv("KEV_PROMPT_LEGACY");
-            return e && *e && std::strcmp(e, "0") != 0;
-        }();
+        // 旧顺序 (Context -> Choice -> Question) 为默认: head-first 顺序
+        // (Question -> Choice -> Context, 供全局前缀复用) 实测 231 题准确率
+        // 97/231 vs 121/231, 不可作为默认。KEV_PROMPT_LEGACY=0 显式开启 head-first。
+        static const bool legacy_prompt = prompt_legacy_default();
         for (size_t i = 0; i < ps.meta.size(); ++i) {
             auto & q = ps.rec.questions[i];
             auto & m = ps.meta[i];
@@ -286,15 +296,23 @@ json systemone_json(KevModel & model, const nlohmann::ordered_json & body, doubl
             } else if (m.type == "score") {
                 std::vector<std::string> levels;
                 for (const auto & value : source["criteria"]) levels.push_back(content(value));
+                if (legacy_prompt) {
+                    // 旧路径(已验收 121/231 配置): 每个等级一条 yes/no 二元 prompt,
+                    // 读 "no"/"yes" logit 归一化, 与 choice/noul 的二元打分同构。
+                    const std::string base = "Context:\n" + state + "\n\nQuestion:\n" + objective;
+                    std::string scale = "Rating scale, from lower to higher:\n";
+                    for (size_t j = 0; j < levels.size(); ++j) {
+                        if (j) scale += "\n";
+                        scale += "- " + levels[j];
+                    }
+                    for (const auto & level : levels)
+                        q.binary_messages.push_back(base + "\n" + scale +
+                                                    "\nIs rating \"" + level + "\" the most appropriate rating?");
+                } else {
                 std::string choices_block;
                 for (size_t j = 0; j < levels.size(); ++j)
                     choices_block += (j ? "\n" : "") + std::string(1, (char) ('A' + j)) + ": " + levels[j];
                 q.letter_choice = true;
-                if (legacy_prompt) {
-                    q.binary_messages.push_back("Context:\n" + state + "\nChoice:\n" + choices_block +
-                                                "\nQuestion:\n" + objective +
-                                                "\nAnswer with the letter of the best choice.");
-                } else {
                 const std::string h = head + "\n\nChoice:\n" + choices_block;
                 q.binary_probe_head = h;
                 q.binary_messages.push_back(h + "\n\nContext:\n" + state +

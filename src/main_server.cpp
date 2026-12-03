@@ -7,6 +7,8 @@
 #include "httplib.h"
 #include "kev_api.h"
 #include "kev_model.h"
+#include "kev_server_backend.h"
+#include "kev_gguf_arch.h"
 // NOTE: llama-free host. Log filtering that used to live here (llama_log_set)
 // is now installed inside the backend dll (the only module linking llama).
 
@@ -76,8 +78,14 @@ static json model_card(const kev::KevModel & m, const std::string & base) {
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--kev-internal-probe") == 0) {
+        const std::string name = argv[2];
+        if (name != "cuda" && name != "vulkan" && name != "sensenova-cuda" && name != "sensenova-vulkan") return 12;
+        return 10 + kev::backend_probe_child(name);
+    }
     std::string model_path, host = "127.0.0.1";
-    std::string backend = "cpu";  // pluggable backend (default "cpu")
+    std::string backend;
+    bool backend_set = false;
     int port = 8008, threads = 0, ctx = -1, max_concurrency = 8, prefix_capacity = 4;
     int n_batch = 0, n_ubatch = 0;   // 0 = use backend defaults (512/256)
     uint64_t kv_budget_bytes = 0;
@@ -113,7 +121,7 @@ int main(int argc, char ** argv) {
         }
         else if (a == "--n-batch") n_batch = std::atoi(next().c_str());
         else if (a == "--n-ubatch") n_ubatch = std::atoi(next().c_str());
-        else if (a == "--backend") backend = next();
+        else if (a == "--backend") { backend = next(); backend_set = true; }
         else if (a == "--gpu-layers") {
             const std::string value = next();
             const auto parsed = std::from_chars(value.data(), value.data() + value.size(), gpu_layers);
@@ -141,8 +149,8 @@ int main(int argc, char ** argv) {
                "                       checks the fixed context after allocation, without resizing it\n"
               "  --n-batch N         llama n_batch (single llama_decode logical max, default 512)\n"
               "  --n-ubatch N        llama n_ubatch (actual prefill block, default 256; must be <= n_batch)\n"
-              "  --backend <name>    cpu (default), vulkan, cuda, gpu, or ik; model adaptation is automatic.\n"
-              "                       ik requires kev-backend-ik.dll / libkev-backend-ik.so.\n"
+              "  --backend <name>    CLI overrides KEV_BACKEND; otherwise default is auto.\n"
+              "                       cpu, vulkan, cuda, gpu, or ik; model adaptation is automatic.\n"
               "  --gpu-layers N      layers offloaded to GPU (neg=all, 0=none; default: neg for gpu backends).\n"
                "  --moe-mode <mode>   MoE expert placement: 'ram' (default, experts stay in host RAM to save\n"
                "                       VRAM, loaded on demand) or 'vram' (experts fully in VRAM). MoE only.\n"
@@ -156,25 +164,38 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "usage: main_server --model model.gguf [options]\n");
         return 2;
     }
+    std::string backend_err;
+    if (!kev::resolve_server_backend(backend_set, backend, std::getenv("KEV_BACKEND"), backend, &backend_err)) {
+        std::fprintf(stderr, "kevcpp error: %s\n", backend_err.c_str());
+        return 2;
+    }
     if (moe_mode != "ram" && moe_mode != "vram") {
         std::fprintf(stderr, "--moe-mode must be 'ram' or 'vram'\n");
         return 2;
     }
-    if ((backend == "cpu" || backend == "ik") && gpu_layers_set && gpu_layers != 0) {
+    if ((backend == "cpu" || backend == "ik" || backend == "sensenova-cpu") && gpu_layers_set && gpu_layers != 0) {
         std::fprintf(stderr, "--gpu-layers must be 0 for CPU backends\n");
         return 2;
     }
-
-    // Single-exe CPU non-HIP gate (fallback, dll portability not required): this
-    // binary is now llama-free, but the env var is harmless and kept as a belt-and-
-    // suspenders guard for any backend dll that registers ggml backends eagerly.
-    // It must be set BEFORE the backend dll is loaded / first llama/ggml call.
-    if (backend == "cpu" || backend == "ik") {
-#if defined(_WIN32)
-        SetEnvironmentVariableA("GGML_BACKEND_DISABLE_GPU", "1");
-#else
-        setenv("GGML_BACKEND_DISABLE_GPU", "1", 1);
-#endif
+    if (backend == "auto") {
+        std::string arch;
+        if (!kev::read_gguf_arch(model_path, arch, &backend_err)) {
+            std::fprintf(stderr, "kevcpp error: cannot read model architecture: %s\n", backend_err.c_str());
+            return 1;
+        }
+        if (!kev::select_automatic_backend(argv[0], arch, gpu_layers_set, gpu_layers, backend, backend_err)) {
+            std::fprintf(stderr, "kevcpp error: %s\n", backend_err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "kevcpp auto selected %s for architecture %s\n", backend.c_str(), arch.c_str());
+    }
+    if (backend != "cpu" && backend != "ik" && backend != "sensenova-cpu" && gpu_layers_set && gpu_layers == 0) {
+        std::fprintf(stderr, "--gpu-layers 0 requires a CPU backend\n");
+        return 2;
+    }
+    if (!kev::protect_cpu_backend(backend)) {
+        std::fprintf(stderr, "kevcpp error: cannot disable GPU backend registration\n");
+        return 1;
     }
 
     // (llama.cpp log filtering is installed inside the backend dll at init; the
@@ -208,7 +229,7 @@ int main(int argc, char ** argv) {
     //    显式给了则用给定值。
     //  - --moe-mode ram  => moe_offload=1, 专家经 tensor_buft_overrides 强制留 host RAM;
     //    --moe-mode vram => moe_offload=0, 专家跟随 n_gpu_layers 全量进显存。
-    if (backend == "cpu" || backend == "ik") {
+    if (backend == "cpu" || backend == "ik" || backend == "sensenova-cpu") {
         opt.n_gpu_layers = 0;
     } else {
         opt.n_gpu_layers = gpu_layers_set ? gpu_layers : -1;

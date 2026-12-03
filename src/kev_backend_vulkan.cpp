@@ -23,6 +23,7 @@
 // future build co-links it with the CPU backend in one binary, define that macro
 // to prefix them to kev_backend_vulkan_*.
 #include "kev_backend.h"
+#include "kev_server_backend.h"
 
 #include "kev_backend_moe.h"
 #include "kev_backend_kv_budget.h"
@@ -31,6 +32,7 @@
 #include "kev_chat_data.h"
 
 #include "llama.h"
+#include "ggml-vulkan.h"
 #include "../third_party/llama.cpp/src/llama-ext.h"
 
 #include <cstring>
@@ -38,6 +40,7 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef KEV_BACKEND_VULKAN_SINGLE_LLAMA
@@ -113,6 +116,62 @@ void op_destroy(kev_backend_t * b) {
     delete kb;
 }
 
+int check_vulkan(std::vector<ggml_backend_dev_t> & devices, char * err, size_t err_cap) {
+    llama_log_set(kev_vulkan_log_filter, nullptr);
+
+    if (std::getenv("GGML_DISABLE_VULKAN") || std::getenv("GGML_BACKEND_DISABLE_GPU")) {
+        write_err(err, err_cap, "Vulkan backend disabled by GGML_DISABLE_VULKAN"); return KEV_PROBE_UNAVAILABLE;
+    }
+    // Match llama's default discrete/integrated priority and device-ID deduplication.
+    std::vector<ggml_backend_dev_t> integrated_devices;
+    try {
+        // Check the first registry initialization directly: the global registry
+        // ignores a null backend and a second attempt may mask a partial failure.
+        if (!ggml_backend_vk_reg()) {
+            write_err(err, err_cap, "Vulkan registry initialization failed"); return KEV_PROBE_ERROR;
+        }
+        llama_backend_init();
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
+        if (!reg) { write_err(err, err_cap, "Vulkan registry not registered"); return KEV_PROBE_ERROR; }
+        if (reg) for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+            auto candidate = ggml_backend_reg_dev_get(reg, i);
+            if (!candidate || !ggml_backend_vk_is_physical_gpu(i)) continue;
+            const auto type = ggml_backend_dev_type(candidate);
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+
+            ggml_backend_t probe = ggml_backend_dev_init(candidate, nullptr);
+            if (!probe) { write_err(err, err_cap, "Vulkan GPU initialization failed"); return KEV_PROBE_ERROR; }
+            const bool is_vulkan = ggml_backend_is_vk(probe);
+            ggml_backend_free(probe);
+            if (!is_vulkan) { write_err(err, err_cap, "selected device is not Vulkan"); return KEV_PROBE_ERROR; }
+
+            if (type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                integrated_devices.push_back(candidate);
+            } else {
+                ggml_backend_dev_props props;
+                ggml_backend_dev_get_props(candidate, &props);
+                bool duplicate = false;
+                for (auto existing : devices) {
+                    ggml_backend_dev_props existing_props;
+                    ggml_backend_dev_get_props(existing, &existing_props);
+                    if (props.device_id && existing_props.device_id && std::strcmp(props.device_id, existing_props.device_id) == 0) {
+                        duplicate = true; break;
+                    }
+                }
+                if (!duplicate) devices.push_back(candidate);
+            }
+        }
+        if (devices.empty()) devices = std::move(integrated_devices);
+        if (devices.empty()) { write_err(err, err_cap, "no Vulkan GPU device available"); return KEV_PROBE_UNAVAILABLE; }
+        devices.push_back(nullptr);
+    } catch (const std::exception & e) {
+        write_err(err, err_cap, "Vulkan GPU initialization failed: " + std::string(e.what())); return KEV_PROBE_ERROR;
+    } catch (...) {
+        write_err(err, err_cap, "Vulkan GPU initialization failed"); return KEV_PROBE_ERROR;
+    }
+    return KEV_PROBE_READY;
+}
+
 int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t err_cap) {
     KevVulkanBackend * kb = as_vulkan(b);
     if (!kb) { write_err(err, err_cap, "null backend"); return 1; }
@@ -120,19 +179,19 @@ int op_init(kev_backend_t * b, const kev_backend_params * p, char * err, size_t 
     if (!p) { write_err(err, err_cap, "backend params required"); return 1; }
     if (p->struct_size < offsetof(kev_backend_params, lm_head) + sizeof(p->lm_head)) { write_err(err, err_cap, "backend params struct too small"); return 1; }
     if (!p->model_path) { write_err(err, err_cap, "model_path required"); return 1; }
-
-    llama_backend_init();
-
-    // Host is llama-free; log filter installed here inside the single-llama module.
-    llama_log_set(kev_vulkan_log_filter, nullptr);
+    if (p->struct_size < offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) || p->n_gpu_layers == 0) {
+        write_err(err, err_cap, "Vulkan backend requires nonzero n_gpu_layers"); return 1;
+    }
+    std::vector<ggml_backend_dev_t> devices;
+    if (check_vulkan(devices, err, err_cap) != KEV_PROBE_READY) return 1;
 
     // Vulkan backend: offload 层数由参数决定(默认 -1 = all layers to GPU, 与 legacy 一致)。
     // Under a GGML_VULKAN build, n_gpu_layers < 0 steers the whole model onto the
     // Vulkan device (ggml-vulkan selected by ggml_backend_load_all / GPU mask).
     llama_model_params mparams = llama_model_default_params();
+    mparams.devices = devices.data();
     int ng = p->struct_size >= offsetof(kev_backend_params, n_gpu_layers) + sizeof(p->n_gpu_layers) ? p->n_gpu_layers : 0;
     const int moe_offload = p->struct_size >= offsetof(kev_backend_params, moe_offload) + sizeof(p->moe_offload) ? p->moe_offload : 0;
-    if (ng == 0 && moe_offload) ng = -1;   // 显式要求省显存但未给层数时, 默认除专家外全上设备
     mparams.n_gpu_layers = ng;
     // MoE 专家 offload(实验性): 用 tensor_buft_overrides 把专家张量留 host RAM 以省显存。
     //
@@ -471,6 +530,11 @@ kev_backend_ops g_ops = {};
 // ---- exported factory ----
 
 extern "C" {
+
+KEV_BACKEND_API int kev_backend_probe_v1(void) {
+    std::vector<ggml_backend_dev_t> devices;
+    return check_vulkan(devices, nullptr, 0);
+}
 
 KEV_BACKEND_API int KEVVK_CHAT_DATA(kev_backend_t * b, int kind, char * out,
                                     size_t cap, size_t * needed, char * err, size_t err_cap) {
