@@ -24,6 +24,11 @@ kevcpp 站在两个先行项目的肩膀上，向它们致谢：
 
 JevBench 231 道公开题（easy/hard/original），letter 决策模式。
 
+下方表格主要为历史测试，不代表本次发布包的逐项验收结果。2026-12-01 至 12-03
+在 legacy prompt 默认设置下重测 Qwen3.5-0.8B Q8_0：Windows CPU 121/231（默认批大小），
+Windows Vulkan 120/231（batch 128）；Linux CPU 120/231、CUDA 120/231，均 231/231 有效。
+不同批大小、模型和硬件可能影响结果；这些结果不替代新发布二进制的验收。
+
 ### 1.1 准确率（Accuracy）
 
 | 系统 | 模型 | 准确率 |
@@ -66,7 +71,7 @@ Qwen3.5-4B，231 题（kevcpp 为 Linux / RTX 5090 CUDA 实测）：
 要点：
 
 - kevcpp CUDA 与 LLM2Jev（同为 GPU prefill-only 路线）延迟同量级，**无需 Python/外部推理引擎**即可达到。
-- 直接使用GGUF量化模型，准确率不降的情况下更快。
+- 直接使用 GGUF 量化模型；准确率和性能取决于模型、量化方式及运行配置。
 - RTX 5090 CUDA 比 9950X 32 线程 CPU 快 20–30×；CPU 线程扩展良好（4 线程慢 \~2.4×）。
 - 诚实口径：绝对数值依赖硬件/驱动/负载，请在自己的环境重新测量。
 
@@ -179,8 +184,8 @@ cmake --build build\vulkan-exp --config Release
 ### 2.2 运行
 
 ```bash
-# CPU 后端（默认）
-./build/bin/kevcpp --model Qwen3.5-4B-Q6_K.gguf --port 8008
+# 显式使用 CPU 后端（不指定 --backend 时自动探测）
+./build/bin/kevcpp --model Qwen3.5-4B-Q6_K.gguf --port 8008 --backend cpu
 
 # CUDA 后端（把 libkev-backend-cuda.so 置于可搜索路径）
 export LD_LIBRARY_PATH=./build-cuda:$LD_LIBRARY_PATH
@@ -221,7 +226,7 @@ RAM offload。显式 KV 预算在上下文分配后检查，并非峰值内存�
 | --- | --- |
 | `--model <gguf>` | 模型路径（必填） |
 | `--host ip` / `--port p` | 监听地址/端口（默认 `127.0.0.1:8008`） |
-| `--backend <name>` | `cpu`（默认）/ `cuda` / `vulkan`；另有 `ik`（BitNet CPU）及 HIP `gpu`，需对应插件 |
+| `--backend <name>` | `auto`（默认）/ `cpu` / `cuda` / `vulkan`；另有 `ik`（BitNet CPU）及 HIP `gpu`，需对应插件 |
 | `--threads N` / `-t N` | 计算线程（0/未设 = 自动探测，上限 32） |
 | `--ctx N` | 上下文大小（默认 8192；长输入可调大） |
 | `--max-concurrency N` | 最大并发（默认 8） |
@@ -244,18 +249,18 @@ RAM offload。显式 KV 预算在上下文分配后检查，并非峰值内存�
 parse（/v1/systemone JSON）
    → encode（state + question 渲染为 token 序列）
    → 前缀 KV 缓存（全局前缀命中则跳过 state prefill）
-   → 一次 prefill 前向
-   → selected LM head：只对决策位置读取 A/B/C/D… 有限几个 letter token 的 logits
+   → 单个 prompt prefill（长输入可能分批）
+   → 读取决策位置的 A/B/C/D… letter token logits
    → softmax → 概率 → answers.decision
 ```
 
-- **单次前向决策**：多选题把全部候选渲染进同一 prompt，**一次 prefill** 同时拿到所有选项 letter 的 logits——
+- **单 prompt 决策**：多选题把全部候选渲染进同一 prompt，一次 prefill 过程拿到所有选项 letter 的 logits——
   不需要像逐候选打分那样跑 N 次前向。
-- **selected LM head 剪枝**：决策只依赖词表中极少几个 letter token 的概率，只计算这些行的 lm\_head 投影
-  （`letter scoring via cached A..Z rows`，`09718b0`），跳过全词表（151k×hidden）投影。
+- **selected LM head 剪枝**：支持该优化的后端只计算决策所需 letter 行的 lm\_head 投影；
+  其他后端可能读取全词表 logits。
 - **全局前缀 KV 缓存**：跨请求复用共享 state 前缀的 KV cache（`--prefix-capacity`），命中时只增量 prefill。
-- **混合架构模型**：Qwen3.5 系（Gated-DeltaNet 循环层 + 全注意力层混合，`src/models/qwen35.cpp`），
-  稳态每请求恰好一次 `llama_decode`。
+- **混合架构模型**：支持 Qwen3.5 系（Gated-DeltaNet 循环层 + 全注意力层混合）；
+  长输入可能按批大小分段执行 decode。
 - **可插拔后端 C-ABI**（`kev_backend.h`）：宿主 `kevcpp` 不链接 llama（llama-free），经版本化 ABI 加载
   CPU/CUDA/Vulkan 后端插件（single-llama rule）。
 
@@ -267,10 +272,10 @@ parse（/v1/systemone JSON）
 | --- | --- | --- | --- |
 | 语言/形态 | Python 服务 | Python 编排 + 外部推理引擎 | **单一 C++ 进程（编排+推理）** |
 | 推理内核 | 自带（Python） | SGLang（CUDA）/ MLX（Metal） | vendored llama.cpp（CPU/CUDA/Vulkan） |
-| 多候选打分 | - | 每候选独立 prompt，N 次 prefill（RadixCache 缓解） | **单 prompt 一次 prefill，一次读全部选项 logits** |
-| lm\\_head | - | 最后位置全词表投影后 gather | **selected rows：只算 letter 行** |
-| 依赖 | Python runtime | Python + SGLang/flashinfer 全家桶 | **零外部运行时依赖** |
-| 部署 | - | 需装引擎+GPU 栈 | 单 exe + 后端 so/dll，复制即用 |
+| 多候选打分 | - | 每候选独立 prompt，N 次 prefill（RadixCache 缓解） | 单 prompt prefill，读取全部选项 logits |
+| lm\\_head | - | 最后位置全词表投影后 gather | 支持的后端可使用 selected rows |
+| 依赖 | Python runtime | Python + SGLang/flashinfer 全家桶 | 无需 Python；需要平台运行库及对应 GPU 驱动 |
+| 部署 | - | 需装引擎+GPU 栈 | 服务程序 + 后端插件 + 必需运行库 |
 | 平台 | - | Linux(NV GPU) / Apple Silicon | **Windows + Linux；CPU/CUDA/Vulkan** |
 | JevBench 4B | 66.2%（4B）/ 71.4%（8B） | 76.2% | **76.6%** |
 
@@ -282,17 +287,16 @@ parse（/v1/systemone JSON）
 
 1. **C++ 原生重实现，无 Python runtime/GIL**：单请求开销与内存占用大幅降低；模块化（HTTP 层 / 编排层 / 后端层
    C-ABI 边界）同时保持与 kev 参考的行为/输出一致性。
-2. **准确率反超**：kev 4B 66.2% → kevcpp 同模型系 4B **76.6%**（+10.4pt），说明工程化前向（量化/缓存/letter
-   打分路径）没有损失、反而稳定复现了模型能力。
-3. **状态前缀 LRU + 全局前缀 KV 缓存**：重复 state 跳过 prefill，稳态每请求只一次 decode。
+2. **历史测试准确率**：kev 4B 66.2%，kevcpp 同模型系 4B **76.6%**（+10.4pt）；
+   不同模型、量化和配置需要分别验收。
+3. **状态前缀 LRU + 全局前缀 KV 缓存**：支持时复用重复 state 的前缀；长输入可能分段 decode。
 
 相对 **llm2jev**：
 
-1. **单进程零依赖**：llm2jev 需 Python + SGLang（及其 flashinfer/CUDA graph 全家桶）或 MLX；kevcpp 是一个 exe +
-   后端插件，复制即部署，嵌入成本近零。
+1. **单进程、无需 Python**：kevcpp 使用服务程序和后端插件，仍需相应平台运行库及 GPU 驱动。
 2. **单次前向多选项**：llm2jev 的 yes/no 逐候选打分对 N 个候选要 N 个 prompt（靠 RadixCache 缓解为增量 prefill）；
    kevcpp 把候选合并进单 prompt，**一次 prefill 同时取得全部选项概率**，算法上更省。
-3. **selected LM head 剪枝**：只计算决策所需 letter 行的 lm\_head 投影，跳过 151k 全词表投影与 gather。
+3. **selected LM head 剪枝**：支持的后端只计算决策所需 letter 行；其他后端可能使用全词表 logits。
 4. **跨平台三后端**：同一 ABI 下 CPU/CUDA/Vulkan 可插拔，覆盖 Windows（AMD iGPU Vulkan）与 Linux
    （9950X CPU / RTX CUDA），llm2jev 不支持 Windows/AMD iGPU 路径。
 5. **确定性**：历史 Qwen CUDA 测试多次复测逐题 0 差异，不能保证所有版本或模型一致。
@@ -303,8 +307,8 @@ parse（/v1/systemone JSON）
 
 - 本仓库为**发版仓库**：只包含已确定的发布版本内容；研发过程、实验记录与调研材料保留在 kevcpp 研发仓库
   （`E:\van\projects\kevcpp`），确认发版后才同步到此处。
-- 当前代码同步自 `v0.9.0-sensenova-backend`（SenseNova 硬件自动路由）。v0.7.1 的运行时 CPU
-  变体 KAT 门控和动态 GPU 注册修复不包含在该源版本中。
+- 当前源码包含 SenseNova 硬件自动路由、GPU 注册检查和实验性 CPU 多变体 KAT 方案；
+  标准发行包使用固定 AVX2 CPU 插件，不包含多变体 dispatcher。
 - 历史版本：`v0.6.0-cuda-backend`（CUDA 后端）；`v0.5.1-letter-selected-rows`（letter + selected-head 基线）；
   `v0.5.0-letter-logit`；`v0.4.0-binary-prefix-reuse`；`v0.3.0-logist`。
 - `CHANGELOG.md` — 版本变化记录。
