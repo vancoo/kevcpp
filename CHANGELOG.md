@@ -11,6 +11,47 @@
 
 ---
 
+## [0.9.0] — 2026-12-03
+
+以下变化相对于 v0.7.1；源码标签指向 `08b038f`。发行候选的验收情况见本节末尾，
+不表示所有发布条件均已满足。
+
+### Added
+
+- 新增实验性 SenseNova-Loop CPU、CUDA 和 Vulkan 插件；宿主读取 GGUF 模型架构，
+  按所选硬件路由到对应插件。插件需独立构建，详见 [SenseNova 插件说明](cmake/sensenova/README.md)。
+- 新增独立构建的 IK CPU 插件，支持 BitNet 架构；GPU offload 等功能不受支持，
+  标准发行候选包不包含该插件。详见 [IK 插件说明](cmake/ik/README.md)。
+- CPU 多指令集 dispatcher 和 KAT 探测扩展至 Linux x86_64；该方案仍为独立构建的实验功能，
+  标准发行候选包使用固定 AVX2 CPU 插件，不包含 dispatcher。详见 [CPU 变体说明](cmake/cpu_variant/README.md)。
+- 增加跨请求 state 前缀 KV 复用和上下文预算配置，具体支持范围取决于后端。
+
+### Changed
+
+- 未指定后端时自动探测可用硬件；显式指定 CPU、CUDA 或 Vulkan 时按硬件选择，
+  模型专用插件由架构路由。选定插件缺失或显式指定的 GPU 不可用时启动失败，避免静默切换硬件。
+- 恢复 legacy prompt 默认行为。移除服务端参数 `--lora`、`--lora-scale`、`--decide-config`、
+  `--temperature`、`--opt-end` 和 `--decide-token`。
+- SenseNova 插件禁用非空序列复制，不支持自动 KV 预算、活动 LoRA 或 MoE 专家 RAM offload；
+  显式 KV 预算在上下文分配后检查，并非峰值内存上限。
+- 服务不提供内置认证，也不读取 `KEV_API_KEY`；对外提供服务时应使用带认证的 TLS 代理。
+
+### Fixed
+
+- 修复 Linux CPU 默认 native 构建在部分硬件上产生非有限数值的问题；默认构建不再启用
+  `GGML_NATIVE`，改用 AVX2/FMA/F16C 配置。
+- 加强 GPU 后端注册和设备可用性检查，避免测试场景中显式选择 GPU 时静默回退 CPU。
+
+### 验收与已知问题
+
+- 发行候选二进制在 JevBench 231 题测试中均有 231/231 请求严格有效；各平台、模型及配置结果见
+  [README 验收报告](README.md#v090-发行候选二进制验收)。
+- Windows Qwen 0.8B CPU 候选结果为 119/231，同配置历史二进制对照为 121/231，尚未通过不回归
+  验收，原因待调查。Linux SenseNova CPU/CUDA 暂无严格可比的历史 legacy 默认配置基线。
+- 项目级许可证尚未确定；上游第三方许可证不构成 kevcpp 项目代码的再分发授权。
+
+---
+
 ## [0.7.1] — 2026-11-20
 
 ### Fixed
@@ -105,4 +146,4 @@
 
 - 分发便携 CPU 时**必须剪除 VNNI dll**（`ggml-cpu-{cascadelake,icelake,alderlake}.dll`），否则
   AVX512_VNNI `vpdpbusd` Q8×Q8 内核在本模型上返回错误概率（见 `docs/portable_backend_deployment.md` §4）。
-- 所有许可证以各自上游（vendored llama.cpp、kev）为准。
+- 第三方组件许可证以各自上游为准；kevcpp 项目级许可证尚未确定。

@@ -24,10 +24,19 @@ kevcpp 站在两个先行项目的肩膀上，向它们致谢：
 
 JevBench 231 道公开题（easy/hard/original），letter 决策模式。
 
-下方表格主要为历史测试，不代表本次发布包的逐项验收结果。2026-12-01 至 12-03
-在 legacy prompt 默认设置下重测 Qwen3.5-0.8B Q8_0：Windows CPU 121/231（默认批大小），
-Windows Vulkan 120/231（batch 128）；Linux CPU 120/231、CUDA 120/231，均 231/231 有效。
-不同批大小、模型和硬件可能影响结果；这些结果不替代新发布二进制的验收。
+### v0.9.0 发行候选二进制验收
+
+以下测试使用源码 `08b038f` 构建的 Windows 和 Linux 发行候选二进制，采用默认 legacy prompt、
+JevBench public original/easy/hard 共 231 题。所有结果均为 231/231 请求严格有效；表中为正确题数。
+数据集 SHA256：`dc3995d8ae1e2fc8e81ce38431add509eb8bb39b85aadfd0c7c32079382dde51`。
+
+| 平台 / 后端 | Qwen3.5-0.8B Q8\\_0 | SenseNova-Loop-9B Q4*K*M |
+| --- | ---: | ---: |
+| Windows / CPU | 119/231 | 197/231 |
+| Windows / Vulkan | 120/231 | 191/231 |
+| Linux / CPU | 120/231 | 194/231 |
+| Linux / CUDA | 120/231 | 194/231 |
+
 
 ### 1.1 准确率（Accuracy）
 
@@ -140,15 +149,15 @@ JevBench 231 题按题型分为 **choice**（多选一，139 题）、**noul**�
 - **管线对非 Qwen 架构同样可用**：Gemma E2B 单次决策 63.2%，接近同量级 Qwen 2B（65.8%），
   无需改动任何模型相关代码。
 - **GPU/CPU 准确率一致（±1 题）**，延迟差距 \~5×，与 §1.2 各后端规律相符。
-- 优势题型（fact/tool_selection/routing_hard 满分）与短板题型（temporal_numeric/probability）
+- 优势题型（fact/tool*selection/routing*hard 满分）与短板题型（temporal\_numeric/probability）
   与 Qwen 系分布不同，属模型能力差异，非管线问题。
 
 ### 1.5 SenseNova-Loop-9B（v0.9.0）
 
 使用 `SenseNova-Loop-9B-Q4_K_M.gguf`，CPU、CUDA 和 Vulkan 插件均完成真实模型功能测试。
-Linux / RTX 5090 D 的 CUDA 自动路由服务完成 JevBench 231 题：**188/231**，无请求失败，
-HTTP 延迟 P50 0.146s、P95 0.890s。CPU 尚未完成完整题集评测；此前 Vulkan 完整题集结果
-为 190/231，但并非当前自动路由版本的严格对照。层卸载数量不代表所有计算均在 GPU 上，
+历史构建中 Linux / RTX 5090 D 的 CUDA 自动路由服务完成 JevBench 231 题：**188/231**，无请求失败，
+HTTP 延迟 P50 0.146s、P95 0.890s；此前 Vulkan 完整题集结果为 190/231。这些历史结果并非发行候选
+二进制的严格对照；候选二进制的 CPU 和 GPU 全量结果见上方验收表。层卸载数量不代表所有计算均在 GPU 上，
 这些结果也不证明不同后端的 logits 数值等价。
 
 ---
